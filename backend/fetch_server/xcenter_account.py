@@ -1,0 +1,415 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Optional delegated sync, scoped to a live Fetch device session."""
+import json
+import secrets
+import time
+from threading import BoundedSemaphore
+from typing import Annotated, Literal
+from urllib.parse import urlsplit
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
+from fastapi.responses import HTMLResponse, RedirectResponse
+from pydantic import BaseModel, ConfigDict, Field
+
+from . import xcenter_sdk as sdk
+from .config import DATA
+from .db import connect
+from .security import digest, safe_name
+
+PREFIX = '/api/v1/account/xcenter'
+BROWSER_COOKIE = '__Secure-fetch-xid'
+SESSION_COOKIE = '__Host-fetch-session'
+WEB_HEADER = 'x-fetch-web'
+LINK_IDLE = 14 * 86400
+SDK_SLOTS = BoundedSemaphore(4)
+UPLOAD_SLOTS = BoundedSemaphore(1)
+
+
+def web_session_cookie(request):
+    if request.headers.get(WEB_HEADER) == '1':
+        return request.cookies.get(SESSION_COOKIE)
+    return None
+
+
+def clear_web_session(response):
+    response.delete_cookie(SESSION_COOKIE, path='/', secure=True, httponly=True, samesite='strict')
+
+
+class LinkRequest(BaseModel):
+    files: bool = False
+
+
+class Choices(BaseModel):
+    settings: bool
+    history: bool
+
+
+class Preferences(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    automatic_updates: bool = True
+    wifi_only: bool = False
+    default_preset: Literal['compatible', 'best', 'audio'] = 'compatible'
+
+
+class PreferencesWrite(BaseModel):
+    revision: Annotated[int, Field(ge=0)]
+    preferences: Preferences
+
+
+class RecordsRequest(BaseModel):
+    cursor: Annotated[str | None, Field(max_length=1024)] = None
+
+
+def _page(message, status=200):
+    return HTMLResponse(
+        '<!doctype html><html lang="en"><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">'
+        '<title>Fetch · X-Center ID</title><main><h1>Fetch</h1><p>' + message + '</p></main>',
+        status_code=status,
+        headers={'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'"},
+    )
+
+
+def _call(config, operation, **fields):
+    if not SDK_SLOTS.acquire(blocking=False):
+        raise HTTPException(429, 'Account service is busy. Please try again.')
+    try:
+        return sdk.call(config, operation, **fields)
+    finally:
+        SDK_SLOTS.release()
+
+
+def _failure(error):
+    if error.expired or error.status in (401, 403):
+        return HTTPException(409, 'X-Center ID access has expired or permission was declined. Reconnect in Settings.')
+    if error.status in (409, 412):
+        return HTTPException(409, 'X-Center ID already has a newer copy. Reload before saving.')
+    if error.status == 413:
+        return HTTPException(413, 'This file exceeds your X-Center Files upload limit.')
+    if error.status == 507:
+        return HTTPException(507, 'X-Center Files does not have enough space.')
+    if error.status == 429:
+        return HTTPException(429, 'X-Center ID is busy. Please try again.')
+    return HTTPException(502, 'X-Center ID could not complete the request.')
+
+
+def _tokens(config, device_id, scope, choice=None, *, include_subject=False):
+    # Remove the refresh token before dispatch. Concurrent requests cannot reuse it,
+    # including after a timeout where the issuer may have already rotated the grant.
+    with connect() as db:
+        db.execute('BEGIN IMMEDIATE')
+        link = db.execute('SELECT * FROM xid_links WHERE device=? AND idle>?', (device_id, time.time())).fetchone()
+        if not link:
+            raise HTTPException(409, 'Connect X-Center ID in Settings first.')
+        if choice and not link[choice]:
+            raise HTTPException(403, 'Enable this sync option in Settings first.')
+        tokens = sdk.unseal(config, device_id, link['tokens'])
+        subject = digest(json.loads(link['identity'])['sub'])
+        if scope not in tokens['scopes']:
+            raise HTTPException(403, 'Grant this permission through X-Center ID in Settings.')
+        if tokens['expires'] > time.time() + 60:
+            db.execute('UPDATE xid_links SET idle=? WHERE device=?', (time.time() + LINK_IDLE, device_id))
+            return (tokens['access'], subject) if include_subject else tokens['access']
+        refresh = tokens.get('refresh')
+        if not refresh:
+            if tokens['expires'] > time.time():
+                return (tokens['access'], subject) if include_subject else tokens['access']
+            raise HTTPException(409, 'Reconnect X-Center ID to continue.')
+        tokens['refresh'] = None
+        claim = sdk.seal(config, device_id, tokens)
+        db.execute('UPDATE xid_links SET tokens=? WHERE device=?', (claim, device_id))
+    try:
+        result = _call(config, 'refresh', refreshToken=refresh)
+    except sdk.SDKError as error:
+        raise _failure(error) from None
+    refreshed = _token_values(result, tokens['scopes'])
+    with connect() as db:
+        changed = db.execute(
+            'UPDATE xid_links SET tokens=?,idle=? WHERE device=? AND tokens=?',
+            (sdk.seal(config, device_id, refreshed), time.time() + LINK_IDLE, device_id, claim),
+        ).rowcount
+    if not changed:
+        raise HTTPException(409, 'The X-Center ID connection changed.')
+    if scope not in refreshed['scopes']:
+        raise HTTPException(403, 'The requested X-Center ID permission is unavailable.')
+    return (refreshed['access'], subject) if include_subject else refreshed['access']
+
+
+def _token_values(tokens, previous_scopes=()):
+    scopes = tokens['scope'].split() if isinstance(tokens.get('scope'), str) else list(previous_scopes)
+    return {
+        'access': tokens['access_token'], 'refresh': tokens.get('refresh_token') if 'offline_access' in scopes else None,
+        'expires': time.time() + float(tokens.get('expires_in', 0)), 'scopes': scopes,
+    }
+
+
+def routes(require_device, own_job):
+    router = APIRouter()
+
+    def configured():
+        config = sdk.configuration()
+        if not config:
+            raise HTTPException(404, 'X-Center ID is unavailable on this server.')
+        return config
+
+    @router.get(PREFIX + '/available')
+    def available():
+        return {'available': sdk.configuration() is not None}
+
+    @router.get(PREFIX + '')
+    def account(device=Depends(require_device), config=Depends(configured)):
+        with connect() as db:
+            link = db.execute('SELECT * FROM xid_links WHERE device=? AND idle>?', (device['id'], time.time())).fetchone()
+        if not link:
+            return {'linked': False}
+        tokens = sdk.unseal(config, device['id'], link['tokens'])
+        identity = json.loads(link['identity'])
+        return {
+            'linked': True, 'name': identity['name'], 'settings': bool(link['settings']),
+            'history': bool(link['history']), 'can_sync': 'app_data' in tokens['scopes'],
+            'stays_signed_in': bool(tokens.get('refresh')),
+            'can_save_files': 'files_write' in tokens['scopes'],
+            'reconnect': not tokens.get('refresh') and tokens['expires'] <= time.time(),
+        }
+
+    @router.post(PREFIX + '/link', status_code=201)
+    def link(body: LinkRequest, device=Depends(require_device), config=Depends(configured)):
+        ident = secrets.token_urlsafe(32)
+        with connect() as db:
+            db.execute('DELETE FROM xid_attempts WHERE device=? OR expires<=?', (device['id'], time.time()))
+            db.execute(
+                'INSERT INTO xid_attempts(id,device,phase,expires) VALUES(?,?,?,?)',
+                (digest(ident), device['id'], 'files' if body.files else 'start', time.time() + 600),
+            )
+        origin = urlsplit(config['redirectUri']).netloc
+        return {'id': ident, 'url': f'https://{origin}{PREFIX}/open/{ident}'}
+
+    @router.get(PREFIX + '/open/{ident}')
+    def authorize(ident: str, config=Depends(configured)):
+        key = digest(ident)
+        with connect() as db:
+            row = db.execute(
+                "SELECT phase FROM xid_attempts WHERE id=? AND expires>? AND phase IN ('start','files')",
+                (key, time.time()),
+            ).fetchone()
+        if not row:
+            return _page('This connection request has expired. Return to Fetch to try again.', 410)
+        scopes = ['openid', 'profile', 'offline_access', 'app_data']
+        if row['phase'] == 'files':
+            scopes.append('files_write')
+        try:
+            begun = _call(dict(config, scopes=scopes), 'begin')
+        except sdk.SDKError as error:
+            raise _failure(error) from None
+        binding = secrets.token_urlsafe(32)
+        transaction = {**begun['transaction'], 'scopes': scopes}
+        with connect() as db:
+            changed = db.execute(
+                'UPDATE xid_attempts SET phase=?,binding=?,state=?,transaction_data=? WHERE id=? AND phase=? AND expires>?',
+                ('browser', digest(binding), digest(transaction['state']), sdk.seal(config, key, transaction),
+                 key, row['phase'], time.time()),
+            ).rowcount
+        if not changed:
+            return _page('This connection request is no longer active.', 410)
+        response = RedirectResponse(begun['url'], status_code=303)
+        response.set_cookie(BROWSER_COOKIE, binding, max_age=600, secure=True, httponly=True, samesite='lax', path=sdk.CALLBACK_PATH)
+        return response
+
+    @router.get(sdk.CALLBACK_PATH)
+    def callback(request: Request, config=Depends(configured)):
+        browser = request.cookies.get(BROWSER_COOKIE)
+        states = request.query_params.getlist('state')
+        if not browser or len(states) != 1:
+            return _page('This sign-in did not come from your Fetch browser session.', 400)
+        with connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute(
+                "SELECT * FROM xid_attempts WHERE state=? AND binding=? AND phase='browser' AND expires>?",
+                (digest(states[0]), digest(browser), time.time()),
+            ).fetchone()
+            if not row:
+                return _page('This sign-in attempt is no longer active.', 410)
+            db.execute("UPDATE xid_attempts SET phase='exchange',transaction_data=NULL WHERE id=?", (row['id'],))
+        try:
+            if 'error' in request.query_params:
+                raise sdk.SDKError()
+            transaction = sdk.unseal(config, row['id'], row['transaction_data'])
+            result = _call(
+                config, 'complete', callback=config['redirectUri'] + '?' + request.url.query,
+                transaction=transaction,
+            )
+            identity = result['identity']
+            subject = identity['sub']
+            if not isinstance(subject, str) or not subject:
+                raise sdk.SDKError()
+            name = identity.get('name') or identity.get('preferred_username') or 'X-Center ID'
+            record = {'name': str(name)[:150], 'sub': subject,
+                      'tokens': _token_values(result['tokens'], transaction['scopes'])}
+        except (sdk.SDKError, HTTPException):
+            with connect() as db:
+                db.execute("UPDATE xid_attempts SET phase='failed' WHERE id=?", (row['id'],))
+            return _page('Sign-in could not be completed. Return to Fetch to try again.', 400)
+        with connect() as db:
+            changed = db.execute(
+                "UPDATE xid_attempts SET phase='ready',result=? WHERE id=? AND phase='exchange' AND expires>?",
+                (sdk.seal(config, row['id'], record), row['id'], time.time()),
+            ).rowcount
+        response = _page(
+            'Return to Fetch to confirm your X-Center ID connection.' if changed else 'This connection request is no longer active.',
+            200 if changed else 410,
+        )
+        response.delete_cookie(BROWSER_COOKIE, path=sdk.CALLBACK_PATH, secure=True, httponly=True)
+        return response
+
+    def attempt(db, ident, device):
+        row = db.execute(
+            'SELECT * FROM xid_attempts WHERE id=? AND device=? AND expires>?',
+            (digest(ident), device['id'], time.time()),
+        ).fetchone()
+        if not row:
+            raise HTTPException(404, 'This connection request is no longer active.')
+        return row
+
+    @router.get(PREFIX + '/link/{ident}')
+    def status(ident: str, device=Depends(require_device), config=Depends(configured)):
+        with connect() as db:
+            row = attempt(db, ident, device)
+        if row['phase'] == 'ready':
+            return {'state': 'ready', 'name': sdk.unseal(config, row['id'], row['result'])['name']}
+        return {'state': 'failed' if row['phase'] == 'failed' else 'pending'}
+
+    @router.post(PREFIX + '/link/{ident}', status_code=204)
+    def approve(ident: str, request: Request, response: Response,
+                authorization: Annotated[str | None, Header()] = None,
+                device=Depends(require_device), config=Depends(configured)):
+        with connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row = attempt(db, ident, device)
+            if row['phase'] != 'ready':
+                raise HTTPException(409, 'Sign-in has not completed.')
+            result = sdk.unseal(config, row['id'], row['result'])
+            previous = db.execute('SELECT * FROM xid_links WHERE device=?', (device['id'],)).fetchone()
+            same = previous and json.loads(previous['identity'])['sub'] == result['sub']
+            identity = json.dumps({'sub': result['sub'], 'name': result['name']})
+            db.execute(
+                'INSERT OR REPLACE INTO xid_links(device,identity,tokens,idle,settings,history) VALUES(?,?,?,?,?,?)',
+                (device['id'], identity, sdk.seal(config, device['id'], result['tokens']),
+                 time.time() + LINK_IDLE, previous['settings'] if same else 0, previous['history'] if same else 0),
+            )
+            db.execute('DELETE FROM xid_attempts WHERE id=?', (row['id'],))
+        if request.headers.get(WEB_HEADER) == '1':
+            bearer = authorization[7:] if authorization and authorization.startswith('Bearer ') else web_session_cookie(request)
+            clear_web_session(response)
+            if result['tokens']['refresh'] and bearer:
+                response.set_cookie(SESSION_COOKIE, bearer, max_age=LINK_IDLE, path='/', secure=True,
+                                    httponly=True, samesite='strict')
+
+    @router.delete(PREFIX + '/link/{ident}', status_code=204)
+    def cancel(ident: str, device=Depends(require_device)):
+        with connect() as db:
+            db.execute('DELETE FROM xid_attempts WHERE id=? AND device=?', (digest(ident), device['id']))
+
+    @router.delete(PREFIX + '', status_code=204)
+    def disconnect(response: Response, device=Depends(require_device)):
+        with connect() as db:
+            db.execute('DELETE FROM xid_attempts WHERE device=?', (device['id'],))
+            db.execute('DELETE FROM xid_links WHERE device=?', (device['id'],))
+        clear_web_session(response)
+
+    @router.put(PREFIX + '/choices', status_code=204)
+    def choices(body: Choices, device=Depends(require_device), config=Depends(configured)):
+        with connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            link = db.execute('SELECT tokens FROM xid_links WHERE device=? AND idle>?', (device['id'], time.time())).fetchone()
+            if not link:
+                raise HTTPException(409, 'Connect X-Center ID first.')
+            tokens = sdk.unseal(config, device['id'], link['tokens'])
+            if (body.settings or body.history) and 'app_data' not in tokens['scopes']:
+                raise HTTPException(403, 'Grant private app storage through X-Center ID.')
+            db.execute('UPDATE xid_links SET settings=?,history=? WHERE device=?', (body.settings, body.history, device['id']))
+
+    @router.get(PREFIX + '/preferences')
+    def get_preferences(device=Depends(require_device), config=Depends(configured)):
+        token = _tokens(config, device['id'], 'app_data', 'settings')
+        try:
+            record = _call(config, 'get', accessToken=token, collection='preferences', id='settings')
+        except sdk.SDKError as error:
+            if error.status == 404:
+                return {'revision': 0, 'preferences': None}
+            raise _failure(error) from None
+        return {'revision': record['revision'], 'preferences': Preferences.model_validate(record['data'])}
+
+    @router.put(PREFIX + '/preferences')
+    def put_preferences(body: PreferencesWrite, device=Depends(require_device), config=Depends(configured)):
+        token = _tokens(config, device['id'], 'app_data', 'settings')
+        try:
+            record = _call(config, 'put', accessToken=token, collection='preferences', id='settings',
+                           revision=body.revision, data=body.preferences.model_dump())
+        except sdk.SDKError as error:
+            raise _failure(error) from None
+        return {'revision': record['revision'], 'preferences': body.preferences}
+
+    @router.post(PREFIX + '/history')
+    def history(body: RecordsRequest, device=Depends(require_device), config=Depends(configured)):
+        token, subject = _tokens(config, device['id'], 'app_data', 'history', include_subject=True)
+        with connect() as db:
+            rows = db.execute(
+                """SELECT id,title,created,size FROM jobs AS j
+                   WHERE owner=? AND state IN ('ready','expired') AND sha256 IS NOT NULL
+                   AND NOT EXISTS (SELECT 1 FROM xid_history_receipts AS r
+                                   WHERE r.owner=j.owner AND r.subject=? AND r.job=j.id)
+                   ORDER BY created DESC LIMIT 26""", (device['owner'], subject),
+            ).fetchall() if not body.cursor else []
+        records = [{
+            'id': row['id'],
+            'data': {'title': row['title'][:200], 'created': row['created'], 'size': row['size']},
+        } for row in rows[:25]]
+        try:
+            page = _call(config, 'history', accessToken=token, records=records, cursor=body.cursor)
+        except sdk.SDKError as error:
+            raise _failure(error) from None
+        with connect() as db:
+            db.executemany('INSERT OR IGNORE INTO xid_history_receipts VALUES(?,?,?)',
+                           ((device['owner'], subject, row['id']) for row in rows[:25]))
+        return {'records': [{'id': row['id'], **row['data']} for row in page['records']],
+                'cursor': page.get('nextCursor'), 'more_to_sync': len(rows) > 25}
+
+    @router.post(PREFIX + '/files/{job_id}', status_code=201)
+    def upload(job_id: UUID, device=Depends(require_device), config=Depends(configured)):
+        row = own_job(str(job_id), device)
+        if row['state'] != 'ready' or not row['file'] or not row['sha256']:
+            raise HTTPException(409, 'The completed download is unavailable.')
+        path = (DATA / row['file']).resolve()
+        if not path.is_relative_to(DATA / 'jobs' / str(job_id)) or not path.is_file():
+            raise HTTPException(410, 'The completed file is unavailable.')
+        if not UPLOAD_SLOTS.acquire(blocking=False):
+            raise HTTPException(429, 'Another file is being saved. Please try again.')
+        try:
+            token, subject = _tokens(config, device['id'], 'files_write', include_subject=True)
+            key = (device['owner'], subject, str(job_id), row['sha256'])
+            where = 'owner=? AND subject=? AND job=? AND sha256=?'
+            with connect() as db:
+                saved = db.execute('SELECT upload FROM xid_uploads WHERE ' + where, key).fetchone()
+            file = dict(size=row['size'], name=safe_name(row['title']) + path.suffix)
+            if saved:
+                upload_id = saved['upload']
+            else:
+                created = _call(config, 'upload_start', accessToken=token, **file)
+                upload_id = created['id']
+                with connect() as db:
+                    db.execute('INSERT INTO xid_uploads VALUES(?,?,?,?,?)', (*key, upload_id))
+            try:
+                return _call(config, 'upload', accessToken=token, path=str(path), **file,
+                             sha256=row['sha256'], uploadId=upload_id)
+            except sdk.SDKError as error:
+                if error.status == 404:
+                    with connect() as db:
+                        db.execute('DELETE FROM xid_uploads WHERE ' + where, key)
+                raise
+        except sdk.SDKError as error:
+            raise _failure(error) from None
+        finally:
+            UPLOAD_SLOTS.release()
+
+    return router

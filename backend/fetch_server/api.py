@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Annotated
 from argon2 import PasswordHasher
 from argon2.exceptions import VerificationError, InvalidHashError
-from fastapi import FastAPI, Depends, Header, HTTPException, Request
+from fastapi import FastAPI, Depends, Header, HTTPException, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from . import __version__
@@ -22,6 +22,7 @@ from .config import DATA, CONCURRENCY, RETENTION, MAX_BYTES, STORE_MODE, SOURCE_
 from .db import init, connect, job_dict, transition
 from .models import Inspect, Selection, CreateJob, Batch, Login, Pair, Priority, Settings, Preset, PairStart
 from .security import digest, validate_url, safe_name
+from .xcenter_account import clear_web_session, routes as xcenter_routes, web_session_cookie
 
 hasher = PasswordHasher()
 rate = defaultdict(deque)
@@ -74,10 +75,16 @@ async def guard(request: Request, call_next):
         response.headers['Content-Security-Policy']="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' https: http://localhost:* http://127.0.0.1:*; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
     return response
 
-def device(authorization: Annotated[str|None,Header()] = None):
-    if not authorization or not authorization.startswith('Bearer '): raise HTTPException(401,'Authentication required')
+def device(request: Request, authorization: Annotated[str|None,Header()] = None):
+    bearer = authorization[7:] if authorization and authorization.startswith('Bearer ') else None
+    cookie = web_session_cookie(request) if bearer is None else None
+    if not bearer and not cookie: raise HTTPException(401,'Authentication required')
     with connect() as db:
-        row = db.execute('SELECT * FROM devices WHERE token=? AND expires>?',(digest(authorization[7:]),time.time())).fetchone()
+        row = db.execute('SELECT * FROM devices WHERE token=? AND expires>?',(digest(bearer or cookie),time.time())).fetchone()
+        if row and cookie:
+            link = db.execute('SELECT 1 FROM xid_links WHERE device=? AND idle>?', (row['id'], time.time())).fetchone()
+            if not link:
+                raise HTTPException(401,'Session expired or revoked')
     if not row: raise HTTPException(401,'Session expired or revoked')
     return dict(row)
 
@@ -89,6 +96,9 @@ def own_job(job_id,d):
     with connect() as db: row = db.execute('SELECT * FROM jobs WHERE id=? AND owner=?',(job_id,d['owner'])).fetchone()
     if not row: raise HTTPException(404,'Download not found')
     return row
+
+
+app.include_router(xcenter_routes(device, own_job))
 
 def issue_device(owner,name,is_admin=False):
     token = secrets.token_urlsafe(40); ident = str(uuid.uuid4()); expires=time.time()+30*86400
@@ -116,8 +126,13 @@ def refresh(d=Depends(device)):
     with connect() as db: db.execute('DELETE FROM devices WHERE id=?',(d['id'],))
     return new
 
+@app.get('/api/v1/auth/session')
+def session(d=Depends(device)):
+    return {'connected': True}
+
 @app.post('/api/v1/auth/logout',status_code=204)
-def logout(d=Depends(device)):
+def logout(response: Response, d=Depends(device)):
+    clear_web_session(response)
     with connect() as db: db.execute('DELETE FROM devices WHERE id=?',(d['id'],))
 
 @app.post('/api/v1/pairing/start')

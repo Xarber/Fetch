@@ -1,0 +1,75 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+import { createHash } from 'node:crypto';
+import { open } from 'node:fs/promises';
+import { pathToFileURL } from 'node:url';
+import { resolve } from 'node:path';
+
+const root = process.env.FETCH_XID_SDK;
+const sdk = await import(pathToFileURL(resolve(root, 'packages/server/index.js')));
+const { operation, config, ...input } = JSON.parse(await new Response(process.stdin).text());
+
+async function upload(client, { path, name, size, sha256, uploadId }) {
+  const file = await open(path, 'r');
+  try {
+    const stat = await file.stat();
+    if (!stat.isFile() || stat.size !== size) throw new Error('Artifact size changed');
+    const hash = createHash('sha256');
+    for await (const chunk of file.createReadStream({ autoClose: false })) hash.update(chunk);
+    if (hash.digest('hex') !== sha256) throw new Error('Artifact checksum changed');
+    const saved = await client.files.uploadChunks({ name, size }, async (position, length) => {
+      const chunk = Buffer.alloc(length);
+      let filled = 0;
+      while (filled < length) {
+        const { bytesRead } = await file.read(chunk, filled, length - filled, position + filled);
+        if (!bytesRead) throw new Error('Artifact ended early');
+        filled += bytesRead;
+      }
+      return chunk.toString('base64');
+    }, { id: uploadId, signal: AbortSignal.timeout(105_000) });
+    const entry = await client.files.get(saved.id, { signal: AbortSignal.timeout(8_000) });
+    if (entry.size !== size || entry.sha256 !== sha256) throw new Error('Saved file integrity is unverified');
+    return { id: entry.id, name: entry.name, size, sha256 };
+  } finally {
+    await file.close();
+  }
+}
+
+async function run() {
+  if (['begin', 'complete', 'refresh'].includes(operation)) {
+    const oidc = await sdk.createXCenterOIDC({ ...config, file: false });
+    switch (operation) {
+      case 'begin': return oidc.begin();
+      case 'complete': return oidc.complete(input.callback, input.transaction);
+      case 'refresh': return oidc.refresh(input.refreshToken);
+    }
+  }
+  const client = sdk.createUserClient({ clientId: config.clientId, getAccessToken: () => input.accessToken });
+  const signal = AbortSignal.timeout(8_000);
+  switch (operation) {
+    case 'list': return client.records.list(input.collection, { cursor: input.cursor, signal });
+    case 'get': return client.records.get(input.collection, input.id, { signal });
+    case 'put': return client.records.put(input.collection, input.id, { data: input.data, public: false }, { revision: input.revision, signal });
+    case 'delete': return client.records.delete(input.collection, input.id, { revision: input.revision, signal });
+    case 'history': {
+      for (const record of input.records) {
+        try {
+          await client.records.put('download_history', record.id, { data: record.data, public: false }, { revision: 0, signal });
+        } catch (error) {
+          if (!(error instanceof sdk.XCenterError) || ![409, 412].includes(error.status)) throw error;
+        }
+      }
+      return client.records.list('download_history', { cursor: input.cursor, signal });
+    }
+    case 'upload_start': return client.files.transfers.start({ name: input.name, size: input.size }, { signal });
+    case 'upload': return upload(client, input);
+    default: throw new Error('Unknown operation');
+  }
+}
+
+try {
+  process.stdout.write(JSON.stringify({ result: await run() }));
+} catch (error) {
+  const status = error instanceof sdk.XCenterError ? error.status : 0;
+  const expired = error?.error === 'invalid_grant';
+  process.stdout.write(JSON.stringify({ error: { status, expired } }));
+}

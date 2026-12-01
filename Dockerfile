@@ -1,11 +1,19 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 FROM denoland/deno:2.5.6 AS javascript
+FROM node:24-bookworm-slim AS xcenter-sdk
+RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates
+COPY backend/xcenter-sdk/install.sh /tmp/install-xcenter-sdk.sh
+RUN sh /tmp/install-xcenter-sdk.sh /opt/fetch-xcenter-sdk
+
 FROM python:3.13-slim-bookworm
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 FETCH_DATA=/data FETCH_WEB=/app/web FETCH_SOURCE_ARCHIVE=/app/fetch-source.tar.gz YTDLP_NO_PLUGINS=1 DENO_DIR=/tmp/deno
 RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg ca-certificates && rm -rf /var/lib/apt/lists/* \
     && groupadd -g 10001 fetch && useradd -u 10001 -g fetch -d /app fetch \
     && mkdir /data /app && chown fetch:fetch /data /app
 COPY --from=javascript /usr/bin/deno /usr/local/bin/deno
+COPY --from=xcenter-sdk /usr/local/bin/node /usr/local/bin/node
+COPY --from=xcenter-sdk /opt/fetch-xcenter-sdk /opt/fetch-xcenter-sdk
+ENV FETCH_XID_BRIDGE=/app/backend/xcenter-sdk/bridge.mjs
 WORKDIR /app
 COPY requirements.lock ./
 RUN pip install --no-cache-dir -r requirements.lock
@@ -16,6 +24,8 @@ COPY backend ./backend
 COPY web ./web
 RUN pip install --no-cache-dir --no-deps .
 COPY backend /source/backend
+COPY config /source/config
+COPY uads.json /source/
 COPY ios /source/ios
 COPY web /source/web
 COPY docs /source/docs
