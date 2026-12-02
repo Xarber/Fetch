@@ -1,0 +1,37 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+import { expect, test } from '@playwright/test';
+
+test('restored account session, settings and sign-out at phone width', async ({ browser }) => {
+ const context = await browser.newContext({ viewport: { width: 390, height: 844 }, serviceWorkers: 'block' });
+ const page = await context.newPage();
+ let authenticated = true;
+ await page.route('**/api/v1/**', async route => {
+  const request = route.request();
+  const path = new URL(request.url()).pathname.replace('/api/v1/', '');
+  if (path === 'account/xcenter/available') return route.fulfill({ json: { available: true } });
+  if (!authenticated) return route.fulfill({ status: 401, json: { detail: 'Sign in again' } });
+  expect(request.headers()['x-fetch-web']).toBe('1');
+  expect(request.headers()['authorization']).toBeUndefined();
+  switch (path) {
+   case 'auth/session': return route.fulfill({ json: { connected: true } });
+   case 'downloads': return route.fulfill({ json: [] });
+   case 'status': return route.fulfill({ json: { storage: { free: 5000 }, worker_online: true } });
+   case 'account/xcenter': return route.fulfill({ json: { linked: true, name: 'Test account', can_sync: true, settings: true, stays_signed_in: true } });
+   case 'account/xcenter/preferences': return route.fulfill({ json: { revision: 1, preferences: { default_preset: 'audio' } } });
+   case 'auth/logout':
+    authenticated = false;
+    return route.fulfill({ status: 204 });
+   default: return route.fulfill({ status: 404, json: {} });
+  }
+ });
+ await page.goto('http://127.0.0.1:8787/#settings');
+ await expect(page.getByText('Connected as Test account')).toBeVisible();
+ await page.getByRole('button', { name: 'Use account settings' }).click();
+ await expect(page.getByLabel('Default format')).toHaveValue('audio');
+ await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+ await page.getByRole('button', { name: 'Sign out', exact: true }).click();
+ await expect(page.getByText('Sign in to Fetch to connect your account.')).toBeVisible();
+ await page.reload();
+ await expect(page.getByText('Sign in to Fetch to connect your account.')).toBeVisible();
+ await context.close();
+});

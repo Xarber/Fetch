@@ -13,6 +13,18 @@ if (managed) {
     actionLabel($('login-submit'), 'Sign in', 'shield');
     actionLabel($('session-button'), 'Sign in', 'shield');
 }
+const accountPath = 'account/xcenter';
+const restoredSession = 'restored-cookie-session';
+function sessionHeaders() {
+    return { 'X-Fetch-Web': '1', ...(token && token !== restoredSession ? { Authorization: `Bearer ${token}` } : {}) };
+}
+let accountAvailable = false;
+let account = { linked: false };
+let attempt = null;
+let pendingBrowser = null;
+let pollTimer;
+let historyCursor;
+const accountRecords = new Map();
 let token = '';
 let jobs = [];
 let inspected = null;
@@ -23,7 +35,7 @@ let taps = 0;
 let lastTap = 0;
 let lastInteraction = Date.now();
 let editing = null;
-const titles = { overview: 'Overview', queue: 'Download queue', library: 'Media library', history: 'History', server: 'Server & security', about: 'About Fetch', ideas: 'Developer ideas' };
+const titles = { overview: 'Overview', queue: 'Download queue', library: 'Media library', history: 'History', server: 'Server & security', settings: 'Settings', about: 'About Fetch', ideas: 'Developer ideas' };
 let toastTimer;
 function toast(message) { $('toast').textContent = message; $('toast').hidden = false; clearTimeout(toastTimer); toastTimer = setTimeout(() => { $('toast').hidden = true; }, 6500); }
 function bytes(value) { if (value == null)
@@ -40,11 +52,12 @@ async function api(path, method = 'GET', body) {
         $('login-dialog').showModal();
         throw new Error('Connect to your server first.');
     }
-    const response = await fetch(`/api/v1/${path}`, { method, headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) }, body: body === undefined ? undefined : JSON.stringify(body), cache: 'no-store' });
+    const response = await fetch(`/api/v1/${path}`, { method, headers: { 'Content-Type': 'application/json', ...sessionHeaders() }, body: body === undefined ? undefined : JSON.stringify(body), cache: 'no-store' });
     const result = response.status === 204 ? {} : await response.json();
     if (!response.ok) {
         if (response.status === 401 && path !== 'auth/login') {
             token = '';
+            resetAccount();
             connected(false);
         }
         throw new Error(typeof result.detail === 'string' ? result.detail : `Request failed (${response.status})`);
@@ -67,6 +80,8 @@ function navigate(target) {
     enter($('view-' + target));
     if (target === 'ideas')
         renderIdeas();
+    if (target === 'settings' && token && accountAvailable)
+        void refreshAccount().catch(e => toast(e.message));
     if (target === 'server' && token && !managed)
         void diagnostics().catch(e => toast(e.message));
 }
@@ -79,7 +94,7 @@ function renderJobs() {
     const sets = { 'recent-jobs': jobs.slice(0, 4), 'queue-jobs': active, 'library-jobs': jobs.filter(j => j.state === 'ready' && j.title.toLowerCase().includes(search)), 'history-jobs': jobs.filter(j => !active.includes(j)) };
     for (const [id, list] of Object.entries(sets)) {
         const container = $(id);
-        const signature = JSON.stringify([list, Boolean(token)]);
+        const signature = JSON.stringify([list, Boolean(token), Boolean(account.can_save_files && !account.reconnect)]);
         if (container.dataset.signature === signature)
             continue;
         container.dataset.signature = signature;
@@ -120,8 +135,14 @@ function renderJobs() {
             }
             row.append(body, node('span', job.state.replaceAll('_', ' '), 'status'));
             const actions = node('div', undefined, 'job-actions');
-            if (job.state === 'ready')
+            if (job.state === 'ready') {
                 actions.append(button('Save file ↓', () => saveFile(job), 'button primary'));
+                if (account.can_save_files && !account.reconnect)
+                    actions.append(button('Save to X-Center Files', async () => {
+                        await api(`${accountPath}/files/${job.id}`, 'POST');
+                        toast('Saved to X-Center Files.');
+                    }));
+            }
             for (const [label, action, states] of [['Pause', 'pause', ['queued', 'downloading']], ['Resume', 'resume', ['paused']], ['Retry', 'retry', ['failed', 'cancelled']], ['Cancel', 'cancel', ['queued', 'downloading', 'postprocessing', 'paused']]]) {
                 if (states.includes(job.state))
                     actions.append(button(label, async () => { await api(`downloads/${job.id}/${action}`, 'POST'); await refresh(); }));
@@ -245,7 +266,7 @@ if (!$("product").hidden)
     history.replaceState({ fetchView: "product" }, "", location.href);
 document.querySelectorAll('[data-close]').forEach(e => e.onclick = () => $(e.dataset.close ?? '').close());
 $('session-button').onclick = () => { if (token) {
-    void api('auth/logout', 'POST').finally(() => { token = ''; jobs = []; connected(false); renderJobs(); });
+    void api('auth/logout', 'POST').finally(() => { token = ''; jobs = []; resetAccount(); connected(false); renderJobs(); });
 }
 else
     $('login-dialog').showModal(); };
@@ -255,6 +276,8 @@ $('login-form').onsubmit = async (e) => { e.preventDefault(); $('login-error').t
     input('password').value = '';
     $('login-dialog').close();
     await refresh();
+    if (accountAvailable)
+        void refreshAccount().catch(e => toast(e.message));
 }
 catch (error) {
     $('login-error').textContent = error.message;
@@ -279,6 +302,9 @@ $('inspect-form').onsubmit = async (e) => {
                 $('audio-id').add(new Option(label, f.format_id));
             $('format-details').append(node('p', label));
         }
+        const preset = $('preset');
+        preset.value = localPreset();
+        preset.dispatchEvent(new Event('change'));
         input('authorized').checked = false;
         $('media-dialog').showModal();
     }
@@ -532,7 +558,7 @@ if ('serviceWorker' in navigator) {
 $('source-button').onclick = async () => { try {
     if (!token)
         throw new Error('Connect before downloading this server’s corresponding source.');
-    const response = await fetch('/api/v1/source', { headers: { Authorization: `Bearer ${token}` }, cache: 'no-store' });
+    const response = await fetch('/api/v1/source', { headers: sessionHeaders(), cache: 'no-store' });
     if (!response.ok)
         throw new Error('The server administrator has not prepared a source archive for this revision.');
     const url = URL.createObjectURL(await response.blob());
@@ -545,3 +571,218 @@ $('source-button').onclick = async () => { try {
 catch (error) {
     toast(error.message);
 } };
+function localPreset() {
+    const value = $('default-preset').value;
+    return value === 'audio' || value === 'best' ? value : 'compatible';
+}
+const presetPreference = $('default-preset');
+try {
+    const saved = localStorage.getItem('fetch.default-preset');
+    if (saved === 'compatible' || saved === 'best' || saved === 'audio')
+        presetPreference.value = saved;
+}
+catch { /* Storage may be unavailable. */ }
+presetPreference.addEventListener('change', () => {
+    try {
+        localStorage.setItem('fetch.default-preset', localPreset());
+    }
+    catch {
+        toast('This preference will last until this page closes.');
+    }
+});
+function renderAccountHistory() {
+    $('account-history').hidden = !account.history || !!account.reconnect;
+    $('account-history-actions').replaceChildren(button('Sync history', () => syncHistory()), ...(historyCursor ? [button('Load more', () => syncHistory(historyCursor))] : []));
+    const rows = [...accountRecords.values()].sort((left, right) => right.created - left.created);
+    $('account-history-records').replaceChildren(...rows.map(record => node('li', `${record.title} · ${new Date(record.created * 1000).toLocaleDateString()} · ${bytes(record.size)}`)));
+}
+async function syncHistory(cursor) {
+    const session = token;
+    const result = await api(`${accountPath}/history`, 'POST', { cursor });
+    if (token !== session || !account.history)
+        return;
+    if (!cursor)
+        accountRecords.clear();
+    for (const record of result.records)
+        accountRecords.set(record.id, record);
+    historyCursor = result.cursor;
+    renderAccountHistory();
+    if (result.more_to_sync)
+        toast('Some earlier downloads remain. Choose Sync history again to continue.');
+}
+function resetAccount() {
+    clearTimeout(pollTimer);
+    pendingBrowser?.close();
+    pendingBrowser = null;
+    attempt = null;
+    account = { linked: false };
+    accountRecords.clear();
+    historyCursor = undefined;
+    renderAccount();
+}
+async function refreshAccount() {
+    const session = token;
+    const value = await api(accountPath);
+    if (token !== session)
+        return;
+    if (!value.history) {
+        accountRecords.clear();
+        historyCursor = undefined;
+    }
+    account = value;
+    if (!attempt)
+        renderAccount();
+    renderJobs();
+}
+async function startAccountLink(files) {
+    // Open synchronously from the click so the browser can permit the new tab.
+    const opened = window.open('about:blank', '_blank');
+    if (!opened)
+        throw new Error('Allow the sign-in tab and try again.');
+    const browser = opened;
+    browser.opener = null;
+    const session = token;
+    let link;
+    try {
+        link = await api(`${accountPath}/link`, 'POST', { files });
+        const url = new URL(link.url);
+        if (url.origin !== location.origin || !url.pathname.startsWith('/api/v1/account/xcenter/open/') || token !== session) {
+            throw new Error('This sign-in link is unavailable.');
+        }
+        browser.location.replace(url);
+    }
+    catch (error) {
+        browser.close();
+        throw error;
+    }
+    pendingBrowser = browser;
+    attempt = link.id;
+    $('account-status').textContent = 'Finish signing in in the X-Center ID tab.';
+    const cancel = button('Cancel connection', async () => {
+        await api(`${accountPath}/link/${link.id}`, 'DELETE');
+        clearTimeout(pollTimer);
+        browser.close();
+        attempt = null;
+        pendingBrowser = null;
+        renderAccount();
+    });
+    $('account-actions').replaceChildren(cancel);
+    const deadline = Date.now() + 600_000;
+    async function poll() {
+        if (attempt !== link.id || token !== session)
+            return;
+        try {
+            const result = await api(`${accountPath}/link/${link.id}`);
+            if (attempt !== link.id || token !== session)
+                return;
+            if (result.state === 'ready') {
+                $('account-status').textContent = `Connect as ${result.name}?`;
+                $('account-actions').prepend(button('Confirm connection', async () => {
+                    await api(`${accountPath}/link/${link.id}`, 'POST');
+                    attempt = null;
+                    pendingBrowser = null;
+                    accountRecords.clear();
+                    historyCursor = undefined;
+                    browser.close();
+                    await refreshAccount();
+                }, 'button primary'));
+                return;
+            }
+            if (result.state === 'failed' || Date.now() > deadline || browser.closed)
+                throw new Error('X-Center ID sign-in ended. Try again.');
+            pollTimer = setTimeout(() => void poll(), 1600);
+        }
+        catch (error) {
+            if (attempt !== link.id)
+                return;
+            attempt = null;
+            pendingBrowser = null;
+            browser.close();
+            renderAccount();
+            toast(error.message);
+        }
+    }
+    void poll();
+}
+function renderAccount() {
+    $('account-sync').hidden = !account.can_sync || !!account.reconnect;
+    $('account-status').textContent = account.linked
+        ? account.reconnect ? 'Reconnect your account to continue syncing.' : `Connected as ${account.name}${account.stays_signed_in ? '' : ' · This session only'}`
+        : token ? 'Connect your account to sync settings and downloads.' : 'Sign in to Fetch to connect your account.';
+    const actions = $('account-actions');
+    actions.replaceChildren();
+    if (token) {
+        if (!account.linked || account.reconnect || !account.can_sync)
+            actions.append(button(account.linked ? 'Reconnect X-Center ID' : 'Connect X-Center ID', () => startAccountLink(!!account.can_save_files), 'button primary'));
+        if (account.linked && !account.can_save_files && !account.reconnect)
+            actions.append(button('Enable saving to Files', () => startAccountLink(true)));
+        if (account.linked)
+            actions.append(button('Disconnect', async () => {
+                await api(accountPath, 'DELETE');
+                if (token === restoredSession) {
+                    token = '';
+                    jobs = [];
+                    connected(false);
+                }
+                resetAccount();
+                renderJobs();
+            }));
+    }
+    input('sync-settings').checked = !!account.settings;
+    input('sync-history').checked = !!account.history;
+    $('settings-sync-actions').replaceChildren();
+    if (account.settings) {
+        $('settings-sync-actions').append(button('Use account settings', async () => {
+            const record = await api(`${accountPath}/preferences`);
+            if (!record.preferences) {
+                toast('No settings are saved to this account yet.');
+                return;
+            }
+            presetPreference.value = record.preferences.default_preset;
+            presetPreference.dispatchEvent(new Event('change'));
+            toast('Account settings applied.');
+        }), button('Save settings to account', async () => {
+            const record = await api(`${accountPath}/preferences`);
+            const preferences = { ...(record.preferences ?? { wifi_only: false, automatic_updates: true }), default_preset: localPreset() };
+            await api(`${accountPath}/preferences`, 'PUT', { revision: record.revision, preferences });
+            toast('Settings saved to account.');
+        }));
+    }
+    renderAccountHistory();
+}
+for (const id of ['sync-settings', 'sync-history'])
+    input(id).addEventListener('change', async () => {
+        const settings = input('sync-settings');
+        const history = input('sync-history');
+        const controls = [settings, history];
+        controls.forEach(control => { control.disabled = true; });
+        try {
+            await api(`${accountPath}/choices`, 'PUT', { settings: settings.checked, history: history.checked });
+            await refreshAccount();
+        }
+        catch (error) {
+            renderAccount();
+            toast(error.message);
+        }
+        finally {
+            controls.forEach(control => { control.disabled = false; });
+        }
+    });
+void fetch(`/api/v1/${accountPath}/available`, { cache: 'no-store' })
+    .then(async (response) => { if (response.ok)
+    accountAvailable = (await response.json()).available === true; })
+    .then(async () => {
+    $('account-nav').hidden = !accountAvailable;
+    if (!accountAvailable)
+        return;
+    if (!token) {
+        const response = await fetch('/api/v1/auth/session', { headers: sessionHeaders(), cache: 'no-store' });
+        if (!response.ok || token)
+            return;
+        token = restoredSession;
+        await refresh();
+    }
+    if (token)
+        await refreshAccount();
+})
+    .catch(() => { });

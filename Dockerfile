@@ -25,6 +25,7 @@ COPY web ./web
 RUN pip install --no-cache-dir --no-deps .
 COPY backend /source/backend
 COPY config /source/config
+COPY deploy /source/deploy
 COPY uads.json /source/
 COPY ios /source/ios
 COPY web /source/web

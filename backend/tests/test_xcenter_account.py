@@ -82,3 +82,104 @@ def test_credentials_are_bound_to_device():
     assert xcenter_sdk.unseal(config, 'device-one', encrypted) == {'token': 'private'}
     with pytest.raises(ValueError):
         xcenter_sdk.unseal(config, 'device-two', encrypted)
+
+
+@pytest.fixture
+def linked_device(accounts, auth):
+    import time
+    from fetch_server.db import connect
+    from fetch_server.security import digest
+
+    config = xcenter_sdk.configuration()
+    with connect() as db:
+        device = db.execute('SELECT id FROM devices WHERE token=?', (digest(auth['Authorization'][7:]),)).fetchone()['id']
+        tokens = {'access': 'old', 'refresh': 'once', 'expires': time.time() - 1,
+                  'scopes': ['openid', 'offline_access', 'app_data', 'files_write']}
+        db.execute(
+            'INSERT INTO xid_links(device,identity,tokens,idle,settings,history) VALUES(?,?,?,?,1,1)',
+            (device, '{"sub":"test-owner","name":"Test"}', xcenter_sdk.seal(config, device, tokens), time.time() + 600),
+        )
+    yield device
+    with connect() as db:
+        db.execute('DELETE FROM xid_links WHERE device=?', (device,))
+
+
+def test_refresh_rotates_once_and_preserves_revision_conflicts(accounts, auth, linked_device, monkeypatch):
+    operations = []
+
+    def provider(config, operation, **fields):
+        operations.append(operation)
+        if operation == 'refresh':
+            assert fields['refreshToken'] == 'once'
+            return {'access_token': 'fresh', 'refresh_token': 'next', 'expires_in': 600}
+        assert fields['accessToken'] == 'fresh'
+        if operation == 'get':
+            return {'revision': 7, 'data': {'default_preset': 'audio'}}
+        assert operation == 'put' and fields['revision'] == 6
+        raise xcenter_sdk.SDKError(status=412)
+
+    monkeypatch.setattr(xcenter_sdk, 'call', provider)
+    response = accounts.get(PREFIX + '/preferences', headers=auth)
+    assert response.json()['revision'] == 7
+    response = accounts.put(PREFIX + '/preferences', headers=auth, json={
+        'revision': 6, 'preferences': {'default_preset': 'best'},
+    })
+    assert response.status_code == 409
+    assert operations == ['refresh', 'get', 'put']
+
+
+def test_uncertain_refresh_is_not_replayed(accounts, auth, linked_device, monkeypatch):
+    attempts = []
+
+    def provider(config, operation, **fields):
+        attempts.append(operation)
+        raise xcenter_sdk.SDKError()
+
+    monkeypatch.setattr(xcenter_sdk, 'call', provider)
+    assert accounts.get(PREFIX + '/preferences', headers=auth).status_code == 502
+    assert accounts.get(PREFIX + '/preferences', headers=auth).status_code == 409
+    assert accounts.get(PREFIX, headers=auth).json()['reconnect'] is True
+    assert attempts == ['refresh']
+
+
+def test_upload_reuses_transfer_after_interruption(accounts, auth, linked_device, monkeypatch):
+    import hashlib
+    import time
+    from uuid import uuid4
+    from fetch_server.config import DATA
+    from fetch_server.db import connect
+
+    job = str(uuid4())
+    relative = 'jobs/' + job + '/file.mp4'
+    path = DATA / relative
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b'isolated artifact')
+    checksum = hashlib.sha256(path.read_bytes()).hexdigest()
+    with connect() as db:
+        db.execute("""INSERT INTO jobs(id,owner,inspection,title,selection,state,created,updated,request_key,file,size,sha256)
+                      VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                   (job, 'admin', 'test', 'Fixture', '{}', 'ready', time.time(), time.time(), job, relative, 17, checksum))
+    operations = []
+
+    def provider(config, operation, **fields):
+        operations.append(operation)
+        if operation == 'refresh':
+            return {'access_token': 'fresh', 'expires_in': 600}
+        if operation == 'upload_start':
+            return {'id': 'stored-transfer'}
+        assert fields['uploadId'] == 'stored-transfer'
+        assert fields['sha256'] == checksum
+        if operations.count('upload') == 1:
+            raise xcenter_sdk.SDKError()
+        return {'id': 'saved-file', 'sha256': checksum}
+
+    monkeypatch.setattr(xcenter_sdk, 'call', provider)
+    try:
+        assert accounts.post(PREFIX + '/files/' + job, headers=auth).status_code == 502
+        response = accounts.post(PREFIX + '/files/' + job, headers=auth)
+        assert response.status_code == 201 and response.json()['sha256'] == checksum
+        assert operations == ['refresh', 'upload_start', 'upload', 'upload']
+    finally:
+        with connect() as db:
+            db.execute('DELETE FROM xid_uploads WHERE job=?', (job,))
+            db.execute('DELETE FROM jobs WHERE id=?', (job,))

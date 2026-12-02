@@ -87,6 +87,7 @@ struct MediaView: View {
     @Environment(\.dismiss) private var dismiss
     let inspection: Inspection
     @State private var selection = Selection()
+    @AppStorage("defaultPreset") private var defaultPreset = "compatible"
     @State private var authorized = false
     @State private var submitting = false
     @State private var requestKey = UUID().uuidString
@@ -135,7 +136,8 @@ struct MediaView: View {
                 } label: { HStack { Spacer(); if submitting { ProgressView() }; Label("Fetch media", systemImage: "arrow.down.circle.fill"); Spacer() } }
                     .disabled(!authorized || submitting || (selection.preset == "custom" && selection.formatId == nil))
             }
-        }.navigationTitle("Choose your media").toolbar { ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() } } }
+        }.onAppear { selection.preset = defaultPreset }
+        .navigationTitle("Choose your media").toolbar { ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() } } }
     }
 }
 struct JobRow: View {
@@ -186,6 +188,9 @@ struct JobDetailView: View {
     @Environment(AppStore.self) private var store
     let jobId: String
     @State private var deleting = false
+    @State private var accountFiles = false
+    @State private var savingToAccount = false
+    @State private var savedToAccount = false
     var body: some View {
         Group {
             if let job = store.jobs.first(where: { $0.id == jobId }) {
@@ -200,6 +205,24 @@ struct JobDetailView: View {
                     }
                     Section {
                         if job.state == "ready" { Button { Task { await store.transfer(job) } } label: { Label("Save to this device", systemImage: "iphone.and.arrow.down") } }
+                        if job.state == "ready", accountFiles, let api = store.api {
+                            Button {
+                                savingToAccount = true
+                                Task {
+                                    defer { savingToAccount = false }
+                                    do {
+                                        let _: EmptyResponse = try await api.request(
+                                            "account/xcenter/files/\(job.id)", method: "POST", timeout: 120
+                                        )
+                                        savedToAccount = true
+                                    } catch { store.error = error.localizedDescription }
+                                }
+                            } label: {
+                                Label(savedToAccount ? "Saved to X-Center Files" : "Save to X-Center Files",
+                                      systemImage: savedToAccount ? "checkmark.circle" : "icloud.and.arrow.up")
+                            }.disabled(savingToAccount || savedToAccount)
+                            if savingToAccount { ProgressView("Saving to X-Center Files…") }
+                        }
                         if ["queued","downloading"].contains(job.state) { Button("Pause server download") { Task { await store.action("pause",job:job) } } }
                         if job.state == "paused" { Button("Resume server download") { Task { await store.action("resume",job:job) } } }
                         if ["failed","cancelled"].contains(job.state) { Button("Retry") { Task { await store.action("retry",job:job) } } }
@@ -211,6 +234,14 @@ struct JobDetailView: View {
                 }.confirmationDialog("Delete the server file and this history entry?", isPresented: $deleting, titleVisibility: .visible) { Button("Delete", role:.destructive) { Task { await store.delete(job) } } }
             } else { ContentUnavailableView("Download removed", systemImage: "tray") }
         }.navigationTitle("Download details")
+            .task(id: store.selectedId) {
+                accountFiles = false
+                savedToAccount = false
+                if let api = store.api, !api.token.isEmpty,
+                   let account: XCenterAccount = try? await api.request("account/xcenter") {
+                    accountFiles = account.canSaveFiles == true && account.reconnect != true
+                }
+            }
     }
 }
 struct LibraryView: View {

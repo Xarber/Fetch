@@ -29,6 +29,7 @@
 <button data-view="history" class="nav"><span data-icon="history"></span> History</button>
 <div class="nav-divider"></div>
 <button data-view="server" class="nav"><span data-icon="server"></span> Server & security</button>
+<button data-view="settings" id="account-nav" class="nav" hidden><span data-icon="shield"></span> Settings</button>
 <button data-view="about" class="nav"><span data-icon="info"></span> About Fetch</button>
 <button data-view="ideas" id="ideas-nav" class="nav" hidden><span data-icon="idea"></span> Developer ideas</button>
 </nav>
@@ -52,8 +53,28 @@
 </section>
 <section id="view-queue" class="view" hidden><div class="section-heading"><div><div class="eyebrow">ONE THING AT A TIME</div><h1>Download queue</h1><p>Source download and conversion happen on your server.</p></div></div><div id="queue-jobs" class="jobs"></div></section>
 <section id="view-library" class="view" hidden><div class="eyebrow">READY WHEN YOU ARE</div><h1>Your media library</h1><p>Prepared server files. Save a copy to keep it on this device.</p><input class="search" id="library-search" placeholder="Search your media" aria-label="Search media"><div id="library-jobs" class="jobs"></div></section>
-<section id="view-history" class="view" hidden><div class="eyebrow">THE WHOLE PICTURE</div><h1>Download history</h1><p>Completed, cancelled and failed server jobs.</p><button id="export-history" class="button"><span data-icon="history"></span>Export history</button><div id="history-jobs" class="jobs"></div></section>
+<section id="view-history" class="view" hidden><div class="eyebrow">THE WHOLE PICTURE</div><h1>Download history</h1><p>Completed, cancelled and failed server jobs.</p><button id="export-history" class="button"><span data-icon="history"></span>Export history</button><div id="history-jobs" class="jobs"></div><article id="account-history" class="panel" hidden><h2>Account history</h2><div id="account-history-actions" class="toolbar"></div><ul id="account-history-records"></ul></article></section>
 <section id="view-server" class="view" hidden><div class="eyebrow">YOUR INFRASTRUCTURE</div><h1>Server & security</h1><div class="settings-grid"><article class="panel" data-developer-only><h2>Engine diagnostics</h2><pre id="diagnostics">Connect to retrieve engine versions.</pre><button id="refresh-diagnostics" class="button"><span data-icon="retry"></span>Refresh diagnostics</button></article><article class="panel" data-developer-only><h2>Resource policies</h2><form id="settings-form"><label>Concurrent jobs<input type="number" id="concurrency" min="1" max="4" value="2" required></label><label>Retention (hours)<input type="number" id="retention" min="1" max="8760" value="168" required></label><button class="button primary">Save policies</button></form><p class="muted">Administrator access required.</p></article><article class="panel"><h2>Pair a trusted device</h2><p>A challenge grants access to your personal library without administrator permissions.</p><button class="button" id="pair-button"><span data-icon="phone"></span>Create one-use challenge</button><output id="pair-result"></output></article><article class="panel"><h2>Paired devices</h2><div id="devices"></div><button id="refresh-devices" class="button"><span data-icon="server"></span>Refresh devices</button></article></div></section>
+<section id="view-settings" class="view" hidden>
+<h1>Settings</h1>
+<article class="panel" aria-labelledby="account-heading">
+<h2 id="account-heading"><span data-icon="shield"></span> X-Center ID</h2>
+<p id="account-status" role="status">Sign in to Fetch to connect your account.</p>
+<div id="account-actions" class="toolbar"></div>
+<a class="button" href="https://id.xcenter.it/" target="_blank" rel="noopener noreferrer">Manage X-Center ID</a>
+</article>
+<article id="account-sync" class="panel" hidden>
+<h2>Sync</h2>
+<label><input type="checkbox" id="sync-settings"> Sync settings</label>
+<label><input type="checkbox" id="sync-history"> Sync download history</label>
+<p>Sync copies selected information to your private Fetch storage. You can remove it through Linked apps.</p>
+<div id="settings-sync-actions" class="toolbar"></div>
+</article>
+<article class="panel">
+<h2>Downloads</h2>
+<label>Default format <select id="default-preset"><option value="compatible">Compatible video</option><option value="best">Best available</option><option value="audio">Audio</option></select></label>
+</article>
+</section>
 <section id="view-about" class="view" hidden><div class="eyebrow">INDEPENDENT BY DESIGN</div><h1>Your media.<br>Your device. Your control.</h1><article class="panel"><h2>Fetch 0.1.0</h2><button data-developer-only id="version-button-about" class="version">Version 0.1.0</button><p>Part of OpenRecode. Original code licensed AGPL-3.0-only.</p><details><summary>✦ What’s New</summary><p>Self-hosted yt-dlp processing, typed format selection, durable queue and authenticated file delivery.</p><h3>Fixes & Improvements</h3><p>Initial development version. Native device and container validation are pending.</p></details><section class="info-section"><h3><span data-icon="shield"></span>Privacy & source authorization</h3><p>Submitted URLs are sent to your server. Original sources can observe its requests. Self-hosting does not establish permission to download media. Fetch does not bypass DRM or paywalls.</p></section><section class="info-section"><h3><span data-icon="retry"></span>Updates</h3><p>No releases have been published. Web updates offer a safe reload when a new application shell is installed. Public release discovery requires an authorized release endpoint.</p></section><button id="source-button" class="button"><span data-icon="code"></span>Download corresponding source</button><p data-developer-only id="build-label" class="muted">Build: development</p><button id="install-button" class="button" hidden><span data-icon="download"></span>Install Fetch</button></article></section>
 <section id="view-ideas" class="view" hidden><div class="eyebrow">MAKE IT BETTER</div><h1>Developer ideas</h1><p>Saved offline in this browser. Export to bring them into development.</p><div class="toolbar"><button id="new-idea" class="button primary"><span data-icon="idea"></span>+ New idea</button><button id="export-ideas" class="button"><span data-icon="download"></span>Export JSON</button><label class="button">Import JSON<input id="import-ideas" type="file" accept="application/json" hidden></label></div><input id="idea-search" class="search" placeholder="Search ideas" aria-label="Search ideas"><div id="ideas-list"></div></section>
 <footer><span>Made for your own little corner of the internet.</span><span>OPENRECODE <b>✳</b></span></footer>

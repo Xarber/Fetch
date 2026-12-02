@@ -27,3 +27,9 @@ Unknown-size files and temporary streams can exceed a soft application quota bri
 ## Distribution
 
 No DRM bypass, protected subscription decryption, paywall bypass, cookie harvesting or untrusted plugin administration is implemented. Source availability does not establish download rights. Store-mode server allowlisting is not enough to claim App Store compliance. AGPL and actual bundled FFmpeg/dependency obligations require review before distribution. No production deployment, official store submission or public release has occurred.
+
+### X-Center ID trust boundary
+
+Linking starts with an existing Fetch session. The issuer credentials stay in the API container. The managed SDK validates discovery, PKCE, state, nonce, token claims and UserInfo. Fetch binds the browser callback to a short-lived HttpOnly cookie and requires confirmation through the originating Fetch session. The one-time link state is consumed before exchange. Delegated tokens are encrypted with an authenticated context bound to the Fetch device, and a refresh token is removed before exchange so it cannot be retried after an uncertain result.
+
+Hosted consent controls whether the issuer grants **Stay signed in**. A refresh grant allows browser restoration through a Strict, Secure, HttpOnly cookie and a same-origin request header. Declining it leaves the existing short session. The two sync controls start off and gate private settings and download history. Settings use revision checks. History carries title, creation time and size from completed downloads. Fetch forwards no source URLs, server addresses or credentials. Saving a file uses separate Files consent and an explicit action on an owned completed download. The upload is chunked, resumable while the issuer retains the transfer, and checked by size and SHA-256. Disconnecting from Fetch removes local token access. Manage the provider grant and cloud records through X-Center ID.

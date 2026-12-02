@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+services:
+  api:
+    environment:
+      FETCH_XID_CONFIG: /run/fetch/xid.json
+    volumes:
+      - type: bind
+        source: /srv/xcenter/shared/secrets/openrecode-fetch/xid.json
+        target: /run/fetch/xid.json
+        read_only: true
+        bind:
+          create_host_path: false
+volumes:
+  fetch-data:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: /srv/xcenter/shared/data/openrecode-fetch/runtime
+    name: openrecode-fetch-shared-data

@@ -11,10 +11,10 @@ struct FetchAPI {
     static var encoder: JSONEncoder {
         let encoder = JSONEncoder(); encoder.keyEncodingStrategy = .convertToSnakeCase; return encoder
     }
-    func request<T: Decodable>(_ path: String, method: String = "GET", body: Data? = nil) async throws -> T {
+    func request<T: Decodable>(_ path: String, method: String = "GET", body: Data? = nil, timeout: TimeInterval = 70) async throws -> T {
         guard let url = URL(string:path,relativeTo:profile.url.appendingPathComponent("api/v1",isDirectory:true)) else { throw URLError(.badURL) }
         var request = URLRequest(url: url)
-        request.httpMethod = method; request.httpBody = body; request.timeoutInterval = 70
+        request.httpMethod = method; request.httpBody = body; request.timeoutInterval = timeout
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         if !token.isEmpty { request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization") }
         let (data, response) = try await URLSession.shared.data(for: request)

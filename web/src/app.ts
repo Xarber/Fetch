@@ -16,9 +16,25 @@ if (managed) {
  actionLabel($('login-submit'), 'Sign in', 'shield');
  actionLabel($('session-button'), 'Sign in', 'shield');
 }
+type Account = {linked:boolean; name?:string; settings?:boolean; history?:boolean; can_sync?:boolean; can_save_files?:boolean; stays_signed_in?:boolean; reconnect?:boolean};
+type Preferences = {automatic_updates:boolean; wifi_only:boolean; default_preset:'compatible'|'best'|'audio'};
+type PreferenceRecord = {revision:number; preferences:Preferences|null};
+type HistoryRecord = {id:string;title:string;created:number;size:number|null};
+const accountPath = 'account/xcenter';
+const restoredSession = 'restored-cookie-session';
+function sessionHeaders(): Record<string,string> {
+ return {'X-Fetch-Web':'1', ...(token && token !== restoredSession ? {Authorization:`Bearer ${token}`} : {})};
+}
+let accountAvailable = false;
+let account: Account = {linked:false};
+let attempt: string | null = null;
+let pendingBrowser: Window | null = null;
+let pollTimer: ReturnType<typeof setTimeout> | undefined;
+let historyCursor: string | undefined;
+const accountRecords = new Map<string, HistoryRecord>();
 let token=''; let jobs:Job[]=[]; let inspected:Inspection|null=null; let requestKey=crypto.randomUUID();
 let view='overview'; let developer=false; let taps=0; let lastTap=0; let lastInteraction=Date.now(); let editing:string|null=null;
-const titles:Record<string,string>={overview:'Overview',queue:'Download queue',library:'Media library',history:'History',server:'Server & security',about:'About Fetch',ideas:'Developer ideas'};
+const titles:Record<string,string>={overview:'Overview',queue:'Download queue',library:'Media library',history:'History',server:'Server & security',settings:'Settings',about:'About Fetch',ideas:'Developer ideas'};
 let toastTimer:ReturnType<typeof setTimeout>;
 function toast(message:string){$('toast').textContent=message; $('toast').hidden=false; clearTimeout(toastTimer); toastTimer=setTimeout(()=>{$('toast').hidden=true;},6500);}
 function bytes(value:number|null|undefined):string {if(value==null) return 'Unknown'; if(value<1024)return `${value} B`; const i=Math.min(3,Math.floor(Math.log(value)/Math.log(1024)));return `${(value/1024**i).toFixed(i===3?1:0)} ${['B','KB','MB','GB'][i]}`;}
@@ -26,9 +42,9 @@ function node<K extends keyof HTMLElementTagNameMap>(tag:K,text?:string,cls?:str
 function button(label:string,run:()=>Promise<void>|void,cls='button'):HTMLButtonElement {const b=node('button',label,cls);b.type='button';b.dataset.label=label;const meaning=actionIcon(label);if(meaning)b.prepend(icon(meaning)); b.onclick=()=>{b.disabled=true;Promise.resolve().then(run).catch(e=>toast(String(e.message??e))).finally(()=>{b.disabled=false;});};return b;}
 async function api<T>(path:string,method='GET',body?:unknown):Promise<T>{
  if(!token && path!=='auth/login'){ $('login-dialog').hidden=false; $<HTMLDialogElement>('login-dialog').showModal(); throw new Error('Connect to your server first.'); }
- const response=await fetch(`/api/v1/${path}`,{method,headers:{'Content-Type':'application/json',...(token?{Authorization:`Bearer ${token}`}:{})},body:body===undefined?undefined:JSON.stringify(body),cache:'no-store'});
+ const response=await fetch(`/api/v1/${path}`,{method,headers:{'Content-Type':'application/json',...sessionHeaders()},body:body===undefined?undefined:JSON.stringify(body),cache:'no-store'});
  const result=response.status===204?{}:await response.json();
- if(!response.ok){if(response.status===401&&path!=='auth/login'){token='';connected(false);}throw new Error(typeof result.detail==='string'?result.detail:`Request failed (${response.status})`);}
+ if(!response.ok){if(response.status===401&&path!=='auth/login'){token='';resetAccount();connected(false);}throw new Error(typeof result.detail==='string'?result.detail:`Request failed (${response.status})`);}
  return result as T;
 }
 function connected(online:boolean){$('connection-dot').classList.toggle('online',online);$('connection-label').textContent=online?'Server connected':'Not connected';actionLabel($('session-button'),token?'Sign out':managed?'Sign in':'Connect server',token?'logout':managed?'shield':'server');}
@@ -39,6 +55,7 @@ function navigate(target:string){
  document.querySelectorAll<HTMLElement>('[data-view]').forEach(e=>e.classList.toggle('active',e.dataset.view===target));
  $('breadcrumb').textContent=titles[target]??target;enter($('view-'+target));
  if(target==='ideas')renderIdeas();
+ if(target==='settings'&&token&&accountAvailable)void refreshAccount().catch(e=>toast(e.message));
  if(target==='server'&&token&&!managed)void diagnostics().catch(e=>toast(e.message));
 }
 function renderJobs(){
@@ -47,7 +64,7 @@ function renderJobs(){
  const search=input('library-search').value.toLowerCase();
  const sets:Record<string,Job[]>={'recent-jobs':jobs.slice(0,4),'queue-jobs':active,'library-jobs':jobs.filter(j=>j.state==='ready'&&j.title.toLowerCase().includes(search)),'history-jobs':jobs.filter(j=>!active.includes(j))};
  for(const [id,list] of Object.entries(sets)){
-  const container=$(id);const signature=JSON.stringify([list,Boolean(token)]);if(container.dataset.signature===signature)continue;container.dataset.signature=signature;const previous=new Set(Array.from(container.querySelectorAll<HTMLElement>('[data-job-id]')).map(el=>el.dataset.jobId));const focused=document.activeElement instanceof HTMLButtonElement&&container.contains(document.activeElement)?{job:document.activeElement.closest<HTMLElement>('[data-job-id]')?.dataset.jobId,label:document.activeElement.dataset.label}:null;container.replaceChildren();
+  const container=$(id);const signature=JSON.stringify([list,Boolean(token),Boolean(account.can_save_files&&!account.reconnect)]);if(container.dataset.signature===signature)continue;container.dataset.signature=signature;const previous=new Set(Array.from(container.querySelectorAll<HTMLElement>('[data-job-id]')).map(el=>el.dataset.jobId));const focused=document.activeElement instanceof HTMLButtonElement&&container.contains(document.activeElement)?{job:document.activeElement.closest<HTMLElement>('[data-job-id]')?.dataset.jobId,label:document.activeElement.dataset.label}:null;container.replaceChildren();
   if(!list.length){const empty=node('div',undefined,'empty');const emptyIcon=node('div',undefined,'empty-symbol');emptyIcon.append(icon('download'));empty.append(emptyIcon,node('strong',token?'Nothing here yet':'Your next great find starts here'),node('p',token?'New downloads will appear here.':'Sign in, then paste your first link.'));container.append(empty);}
   for(const job of list){
    const row=node('article',undefined,'job');row.dataset.jobId=job.id;const symbol=node('div',undefined,'job-icon');symbol.append(icon(job.state==='ready'?'check':job.state==='failed'?'alert':'download'));row.append(symbol);
@@ -61,7 +78,13 @@ function renderJobs(){
    if(job.state==='downloading'&&job.progress.total_bytes){const progress=node('progress');progress.max=job.progress.total_bytes;progress.value=job.progress.downloaded_bytes??0;progress.setAttribute('aria-label','Server download progress');body.append(progress);}
    row.append(body,node('span',job.state.replaceAll('_',' '),'status'));
    const actions=node('div',undefined,'job-actions');
-   if(job.state==='ready') actions.append(button('Save file ↓',()=>saveFile(job),'button primary'));
+   if(job.state==='ready') {
+    actions.append(button('Save file ↓',()=>saveFile(job),'button primary'));
+    if (account.can_save_files && !account.reconnect) actions.append(button('Save to X-Center Files', async()=>{
+     await api(`${accountPath}/files/${job.id}`, 'POST');
+     toast('Saved to X-Center Files.');
+    }));
+   }
    for(const [label,action,states] of [['Pause','pause',['queued','downloading']],['Resume','resume',['paused']],['Retry','retry',['failed','cancelled']],['Cancel','cancel',['queued','downloading','postprocessing','paused']]] as const){
     if((states as readonly string[]).includes(job.state))actions.append(button(label,async()=>{await api(`downloads/${job.id}/${action}`,'POST');await refresh();}));
    }
@@ -136,8 +159,8 @@ document.querySelectorAll<HTMLElement>('[data-go]').forEach(el => el.onclick = (
 restoreRoute();
 if (!$("product").hidden) history.replaceState({ fetchView: "product" }, "", location.href);
 document.querySelectorAll<HTMLElement>('[data-close]').forEach(e=>e.onclick=()=> $<HTMLDialogElement>(e.dataset.close??'').close());
-$('session-button').onclick=()=>{if(token){void api('auth/logout','POST').finally(()=>{token='';jobs=[];connected(false);renderJobs();});}else $<HTMLDialogElement>('login-dialog').showModal();};
-$('login-form').onsubmit=async e=>{e.preventDefault();$('login-error').textContent='';try{const result=await api<{token:string}>('auth/login','POST',{username:input('username').value,password:input('password').value,device_name:'Fetch Web'});token=result.token;input('password').value='';$<HTMLDialogElement>('login-dialog').close();await refresh();}catch(error){$('login-error').textContent=(error as Error).message;}};
+$('session-button').onclick=()=>{if(token){void api('auth/logout','POST').finally(()=>{token='';jobs=[];resetAccount();connected(false);renderJobs();});}else $<HTMLDialogElement>('login-dialog').showModal();};
+$('login-form').onsubmit=async e=>{e.preventDefault();$('login-error').textContent='';try{const result=await api<{token:string}>('auth/login','POST',{username:input('username').value,password:input('password').value,device_name:'Fetch Web'});token=result.token;input('password').value='';$<HTMLDialogElement>('login-dialog').close();await refresh();if(accountAvailable)void refreshAccount().catch(e=>toast(e.message));}catch(error){$('login-error').textContent=(error as Error).message;}};
 $('inspect-form').onsubmit=async e=>{
  e.preventDefault();const b=$<HTMLButtonElement>('inspect-button');b.disabled=true;b.textContent='Inspecting…';
  try{
@@ -145,6 +168,7 @@ $('inspect-form').onsubmit=async e=>{
   $('media-title').textContent=inspected.title;$('media-meta').textContent=[inspected.creator,inspected.source,inspected.duration?`${Math.round(inspected.duration)} seconds`:null].filter(Boolean).join(' · ');
   $('format-id').replaceChildren();$('audio-id').replaceChildren(new Option('None',''));$('format-details').replaceChildren();
   for(const f of inspected.formats){const label=[f.format_id,f.ext,f.height?`${f.height}p`:null,f.vcodec,f.acodec].filter(Boolean).join(' · ');$<HTMLSelectElement>('format-id').add(new Option(label,f.format_id));if(f.vcodec==='none')$<HTMLSelectElement>('audio-id').add(new Option(label,f.format_id));$('format-details').append(node('p',label));}
+  const preset=$<HTMLSelectElement>('preset');preset.value=localPreset();preset.dispatchEvent(new Event('change'));
   input('authorized').checked=false;$<HTMLDialogElement>('media-dialog').showModal();
  }catch(error){toast((error as Error).message);}finally{b.disabled=false;actionLabel(b,'Inspect link','search');}
 };
@@ -213,4 +237,190 @@ function workerRelease(worker:ServiceWorker):Promise<ReleaseData>{return new Pro
 function renderRelease(container:HTMLElement,data:ReleaseData){container.replaceChildren();container.append(node('h3',`Fetch ${data.version}`));const icons:Record<string,string>={'server.rack':'▤','folder':'▣','arrow.down.circle':'↓'};for(const item of data.highlights??[])container.append(node('p',`${icons[item.icon]??'✦'} ${item.text}`));const details=node('details');details.append(node('summary','Fixes & Improvements'));for(const text of data.fixes??[])details.append(node('p',text));container.append(details);}
 if('serviceWorker' in navigator){void navigator.serviceWorker.ready.then(reg=>reg.active?workerRelease(reg.active):null).then(data=>{if(!data)return;const previous=localStorage.getItem('fetch.lastWebBuild');localStorage.setItem('fetch.lastWebBuild',data.webBuild);if(previous&&previous!==data.webBuild){renderRelease($('whatsnew-notes'),data);if (!$('workspace').hidden) $<HTMLDialogElement>('whatsnew-dialog').showModal();}}).catch(()=>{/* Offline/restricted storage does not block the app. */});}
 
-$('source-button').onclick=async()=>{try{if(!token)throw new Error('Connect before downloading this server’s corresponding source.');const response=await fetch('/api/v1/source',{headers:{Authorization:`Bearer ${token}`},cache:'no-store'});if(!response.ok)throw new Error('The server administrator has not prepared a source archive for this revision.');const url=URL.createObjectURL(await response.blob());const link=node('a');link.href=url;link.download='Fetch-corresponding-source.tar.gz';link.click();setTimeout(()=>URL.revokeObjectURL(url),2000);}catch(error){toast((error as Error).message);}};
+$('source-button').onclick=async()=>{try{if(!token)throw new Error('Connect before downloading this server’s corresponding source.');const response=await fetch('/api/v1/source',{headers:sessionHeaders(),cache:'no-store'});if(!response.ok)throw new Error('The server administrator has not prepared a source archive for this revision.');const url=URL.createObjectURL(await response.blob());const link=node('a');link.href=url;link.download='Fetch-corresponding-source.tar.gz';link.click();setTimeout(()=>URL.revokeObjectURL(url),2000);}catch(error){toast((error as Error).message);}};
+
+function localPreset(): Preferences['default_preset'] {
+ const value = $<HTMLSelectElement>('default-preset').value;
+ return value === 'audio' || value === 'best' ? value : 'compatible';
+}
+const presetPreference = $<HTMLSelectElement>('default-preset');
+try {
+ const saved = localStorage.getItem('fetch.default-preset');
+ if (saved === 'compatible' || saved === 'best' || saved === 'audio') presetPreference.value = saved;
+} catch { /* Storage may be unavailable. */ }
+presetPreference.addEventListener('change', () => {
+ try { localStorage.setItem('fetch.default-preset', localPreset()); }
+ catch { toast('This preference will last until this page closes.'); }
+});
+
+function renderAccountHistory() {
+ $('account-history').hidden = !account.history || !!account.reconnect;
+ $('account-history-actions').replaceChildren(
+  button('Sync history', () => syncHistory()),
+  ...(historyCursor ? [button('Load more', () => syncHistory(historyCursor))] : []),
+ );
+ const rows = [...accountRecords.values()].sort((left,right) => right.created-left.created);
+ $('account-history-records').replaceChildren(...rows.map(record => node(
+  'li', `${record.title} · ${new Date(record.created * 1000).toLocaleDateString()} · ${bytes(record.size)}`,
+ )));
+}
+async function syncHistory(cursor?: string) {
+ const session = token;
+ const result = await api<{records:HistoryRecord[];cursor?:string;more_to_sync:boolean}>(`${accountPath}/history`, 'POST', {cursor});
+ if (token !== session || !account.history) return;
+ if (!cursor) accountRecords.clear();
+ for (const record of result.records) accountRecords.set(record.id, record);
+ historyCursor = result.cursor;
+ renderAccountHistory();
+ if (result.more_to_sync) toast('Some earlier downloads remain. Choose Sync history again to continue.');
+}
+function resetAccount() {
+ clearTimeout(pollTimer);
+ pendingBrowser?.close();
+ pendingBrowser = null;
+ attempt = null;
+ account = {linked:false};
+ accountRecords.clear();
+ historyCursor = undefined;
+ renderAccount();
+}
+async function refreshAccount() {
+ const session = token;
+ const value = await api<Account>(accountPath);
+ if (token !== session) return;
+ if (!value.history) { accountRecords.clear(); historyCursor = undefined; }
+ account = value;
+ if (!attempt) renderAccount();
+ renderJobs();
+}
+async function startAccountLink(files: boolean) {
+ // Open synchronously from the click so the browser can permit the new tab.
+ const opened = window.open('about:blank', '_blank');
+ if (!opened) throw new Error('Allow the sign-in tab and try again.');
+ const browser: Window = opened;
+ browser.opener = null;
+ const session = token;
+ let link: {id:string;url:string};
+ try {
+  link = await api(`${accountPath}/link`, 'POST', {files});
+  const url = new URL(link.url);
+  if (url.origin !== location.origin || !url.pathname.startsWith('/api/v1/account/xcenter/open/') || token !== session) {
+   throw new Error('This sign-in link is unavailable.');
+  }
+  browser.location.replace(url);
+ } catch (error) {
+  browser.close();
+  throw error;
+ }
+ pendingBrowser = browser;
+ attempt = link.id;
+ $('account-status').textContent = 'Finish signing in in the X-Center ID tab.';
+ const cancel = button('Cancel connection', async () => {
+  await api(`${accountPath}/link/${link.id}`, 'DELETE');
+  clearTimeout(pollTimer);
+  browser.close();
+  attempt = null;
+  pendingBrowser = null;
+  renderAccount();
+ });
+ $('account-actions').replaceChildren(cancel);
+ const deadline = Date.now() + 600_000;
+ async function poll() {
+  if (attempt !== link.id || token !== session) return;
+  try {
+   const result = await api<{state:string;name?:string}>(`${accountPath}/link/${link.id}`);
+   if (attempt !== link.id || token !== session) return;
+   if (result.state === 'ready') {
+    $('account-status').textContent = `Connect as ${result.name}?`;
+    $('account-actions').prepend(button('Confirm connection', async()=>{
+     await api(`${accountPath}/link/${link.id}`, 'POST');
+     attempt = null;
+     pendingBrowser = null;
+     accountRecords.clear();
+     historyCursor = undefined;
+     browser.close();
+     await refreshAccount();
+    }, 'button primary'));
+    return;
+   }
+   if (result.state === 'failed' || Date.now() > deadline || browser.closed) throw new Error('X-Center ID sign-in ended. Try again.');
+   pollTimer = setTimeout(() => void poll(), 1600);
+  } catch (error) {
+   if (attempt !== link.id) return;
+   attempt = null;
+   pendingBrowser = null;
+   browser.close();
+   renderAccount();
+   toast((error as Error).message);
+  }
+ }
+ void poll();
+}
+function renderAccount() {
+ $('account-sync').hidden = !account.can_sync || !!account.reconnect;
+ $('account-status').textContent = account.linked
+  ? account.reconnect ? 'Reconnect your account to continue syncing.' : `Connected as ${account.name}${account.stays_signed_in ? '' : ' · This session only'}`
+  : token ? 'Connect your account to sync settings and downloads.' : 'Sign in to Fetch to connect your account.';
+ const actions = $('account-actions');
+ actions.replaceChildren();
+ if (token) {
+  if (!account.linked || account.reconnect || !account.can_sync) actions.append(button(
+   account.linked ? 'Reconnect X-Center ID' : 'Connect X-Center ID', () => startAccountLink(!!account.can_save_files), 'button primary',
+  ));
+  if (account.linked && !account.can_save_files && !account.reconnect) actions.append(button('Enable saving to Files', () => startAccountLink(true)));
+  if (account.linked) actions.append(button('Disconnect', async()=>{
+   await api(accountPath, 'DELETE');
+   if (token === restoredSession) { token = ''; jobs = []; connected(false); }
+   resetAccount();
+   renderJobs();
+  }));
+ }
+ input('sync-settings').checked = !!account.settings;
+ input('sync-history').checked = !!account.history;
+ $('settings-sync-actions').replaceChildren();
+ if (account.settings) {
+  $('settings-sync-actions').append(
+   button('Use account settings', async()=>{
+    const record = await api<PreferenceRecord>(`${accountPath}/preferences`);
+    if (!record.preferences) { toast('No settings are saved to this account yet.'); return; }
+    presetPreference.value = record.preferences.default_preset;
+    presetPreference.dispatchEvent(new Event('change'));
+    toast('Account settings applied.');
+   }),
+   button('Save settings to account', async()=>{
+    const record = await api<PreferenceRecord>(`${accountPath}/preferences`);
+    const preferences: Preferences = {...(record.preferences ?? {wifi_only:false,automatic_updates:true}),default_preset:localPreset()};
+    await api(`${accountPath}/preferences`, 'PUT', {revision:record.revision, preferences});
+    toast('Settings saved to account.');
+   }),
+  );
+ }
+ renderAccountHistory();
+}
+for (const id of ['sync-settings','sync-history']) input(id).addEventListener('change', async () => {
+ const settings = input('sync-settings');
+ const history = input('sync-history');
+ const controls = [settings, history];
+ controls.forEach(control => { control.disabled = true; });
+ try {
+  await api(`${accountPath}/choices`, 'PUT', {settings:settings.checked,history:history.checked});
+  await refreshAccount();
+ } catch (error) {
+  renderAccount();
+  toast((error as Error).message);
+ } finally { controls.forEach(control => { control.disabled = false; }); }
+});
+void fetch(`/api/v1/${accountPath}/available`, {cache:'no-store'})
+ .then(async response => { if (response.ok) accountAvailable = (await response.json()).available === true; })
+ .then(async () => {
+  $('account-nav').hidden = !accountAvailable;
+  if (!accountAvailable) return;
+  if (!token) {
+   const response = await fetch('/api/v1/auth/session', {headers:sessionHeaders(),cache:'no-store'});
+   if (!response.ok || token) return;
+   token = restoredSession;
+   await refresh();
+  }
+  if (token) await refreshAccount();
+ })
+ .catch(() => { /* Account controls remain disabled without a configured server. */ });

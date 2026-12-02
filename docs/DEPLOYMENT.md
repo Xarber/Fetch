@@ -55,3 +55,11 @@ The managed origin is `https://fetch.xcenter.it`. Its dedicated Nginx virtual ho
 Set `FETCH_MANAGED=1` in the server dotenv to serve the same-origin sign-in and hide diagnostic and developer fields. The iOS GitHub Actions workflow embeds the managed endpoint by default. Set repository Actions variable `FETCH_SERVER_URL` to override it. Choose the manual `self-hosted` variant to build with server entry enabled. Neither configuration contains login credentials.
 
 Validate the exact image tag, TLS, API authentication, worker heartbeat and a controlled media transfer before promotion. Keep the immediately previous image and volume for rollback.
+
+### Account storage and Fetch data on X-Center
+
+Fetch uses the registered callback `https://fetch.xcenter.it/api/account/callback`. Keep the existing confidential credential in `/srv/xcenter/shared/secrets/openrecode-fetch/xid.json` with root ownership, group 10001, and mode 0440. The parent stays private. The JSON fields are `clientId`, `clientSecret` and `redirectUri`. The production Compose override mounts it read-only in the API container and leaves the worker without access to it.
+
+The override mounts the dedicated shared ext4 Fetch directory as `openrecode-fetch-shared-data`. Before switching from the previous named volume, verify the mount, capture an online SQLite backup, stage volumes separately, then stop only Fetch's API and worker for the final copy. Verify the copied database with `PRAGMA quick_check`, preserve ownership (10001:10001) and restart Fetch. Keep the original volume and image. To roll back the application while preserving new writes, use the previous image with the new shared volume. Roll back to the original volume only before accepting traffic or after copying and validating the current state.
+
+Check the live API health, paired worker heartbeat, served commit, storage floor, and authorized transfer. For accounts, verify the public callback, consented sign-in and renewal, private settings and history, and a checksum-verified file saved to the account's root Files area. Test with disposable account data.

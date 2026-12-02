@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+import AuthenticationServices
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 import UserNotifications
 
@@ -9,6 +11,9 @@ struct SettingsView: View {
     var body: some View {
         @Bindable var store=store
         Form {
+            if let api = store.api, store.connected {
+                XCenterAccountSection(api: api).id(api.profile.id)
+            }
             if AppStore.managedServer != nil {
                 Section("Fetch") {
                     if !store.connected {
@@ -295,5 +300,294 @@ struct DeveloperAccess<Content: View>: View {
     var body: some View {
         if store.developer { content() }
         else { ContentUnavailableView("Developer access expired", systemImage: "lock", description: Text("Return to Settings and tap the version three times to reopen developer options.")) }
+    }
+}
+
+struct XCenterAccount: Decodable {
+    let linked: Bool
+    var name: String?
+    var settings: Bool?
+    var history: Bool?
+    var canSync: Bool?
+    var canSaveFiles: Bool?
+    var reconnect: Bool?
+    var staysSignedIn: Bool?
+}
+
+private struct XCenterAvailability: Decodable { let available: Bool }
+private struct XCenterLink: Decodable { let id: String; let url: URL }
+private struct XCenterLinkStatus: Decodable { let state: String; let name: String? }
+private struct XCenterPreferences: Codable {
+    let automaticUpdates: Bool
+    let wifiOnly: Bool
+    let defaultPreset: String
+}
+private struct XCenterPreferenceRecord: Decodable {
+    let revision: Int
+    let preferences: XCenterPreferences?
+}
+private struct XCenterHistoryRecord: Decodable, Identifiable {
+    let id: String
+    let title: String
+    let created: TimeInterval
+}
+private struct XCenterHistoryPage: Decodable {
+    let records: [XCenterHistoryRecord]
+    let cursor: String?
+    let moreToSync: Bool
+}
+
+@MainActor
+private final class XCenterBrowserAnchor: NSObject, ASWebAuthenticationPresentationContextProviding {
+    let window: UIWindow
+
+    init(window: UIWindow) { self.window = window }
+
+    func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor { window }
+}
+
+@MainActor
+private struct XCenterAccountSection: View {
+    let api: FetchAPI
+    @AppStorage("automaticUpdates") private var automaticUpdates = true
+    @AppStorage("wifiOnly") private var wifiOnly = false
+    @AppStorage("defaultPreset") private var defaultPreset = "compatible"
+    @State private var available = false
+    @State private var account = XCenterAccount(linked: false)
+    @State private var browser: ASWebAuthenticationSession?
+    @State private var browserAnchor: XCenterBrowserAnchor?
+    @State private var linking: Task<Void, Never>?
+    @State private var attempt: XCenterLink?
+    @State private var proposedName: String?
+    @State private var showingConfirmation = false
+    @State private var working = false
+    @State private var message: String?
+    @State private var records: [XCenterHistoryRecord] = []
+    @State private var cursor: String?
+
+    private let accountPath = "account/xcenter"
+
+    var body: some View {
+        if available {
+            Section("X-Center ID") {
+                if account.linked {
+                    Label(account.name ?? "Connected", systemImage: "person.crop.circle")
+                    if account.staysSignedIn != true {
+                        Text("This session only").font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                if !account.linked || account.reconnect == true || account.canSync != true {
+                    Button {
+                        begin(files: account.canSaveFiles == true)
+                    } label: {
+                        Label(account.linked ? "Reconnect X-Center ID" : "Connect X-Center ID", systemImage: "person.crop.circle.badge.plus")
+                    }.disabled(working || linking != nil)
+                }
+                if account.linked, account.canSaveFiles != true, account.reconnect != true {
+                    Button { begin(files: true) } label: {
+                        Label("Enable saving to Files", systemImage: "icloud.and.arrow.up")
+                    }.disabled(working || linking != nil)
+                }
+                if linking != nil {
+                    ProgressView("Waiting for sign-in…")
+                    Button("Cancel connection") { stopLinking() }
+                }
+                if let message { Text(message).foregroundStyle(.secondary) }
+                Link(destination: URL(string: "https://id.xcenter.it/")!) {
+                    Label("Manage X-Center ID", systemImage: "arrow.up.right")
+                }
+                if account.linked {
+                    Button("Disconnect from Fetch", role: .destructive) {
+                        perform {
+                            let _: EmptyResponse = try await api.request(accountPath, method: "DELETE")
+                            records = []
+                            cursor = nil
+                            try await reloadAccount()
+                        }
+                    }.disabled(working || linking != nil)
+                }
+            }
+            if account.canSync == true, account.reconnect != true {
+                Section("Account sync") {
+                    Toggle("Sync settings", isOn: Binding(
+                        get: { account.settings == true },
+                        set: { setChoices(settings: $0, history: account.history == true) }
+                    ))
+                    Toggle("Sync download history", isOn: Binding(
+                        get: { account.history == true },
+                        set: { setChoices(settings: account.settings == true, history: $0) }
+                    ))
+                    if account.settings == true {
+                        Picker("Default download format", selection: $defaultPreset) {
+                            Text("Compatible video").tag("compatible")
+                            Text("Best available").tag("best")
+                            Text("Audio").tag("audio")
+                        }
+                        Button("Use account settings") { perform { try await loadPreferences() } }
+                        Button("Save settings to account") { perform { try await writePreferences() } }
+                    }
+                    if account.history == true {
+                        Button("Sync history") { perform { try await syncHistory() } }
+                        if !records.isEmpty {
+                            DisclosureGroup("Account history") {
+                                ForEach(records) { record in
+                                    LabeledContent(record.title, value: Date(timeIntervalSince1970: record.created).formatted(date: .abbreviated, time: .omitted))
+                                }
+                                if let cursor {
+                                    Button("Load more") { perform { try await syncHistory(cursor: cursor) } }
+                                }
+                            }
+                        }
+                    }
+                }.disabled(working)
+            }
+        }
+        Color.clear.frame(height: 0).listRowInsets(EdgeInsets()).accessibilityHidden(true)
+            .task {
+                guard !api.token.isEmpty,
+                      let status: XCenterAvailability = try? await api.request(accountPath + "/available"),
+                      status.available else { return }
+                available = true
+                try? await reloadAccount()
+            }
+            .onDisappear { stopLinking() }
+            .confirmationDialog(
+                "Connect as \(proposedName ?? "X-Center ID")?",
+                isPresented: $showingConfirmation, titleVisibility: .visible
+            ) {
+                Button("Confirm connection") { approveLink() }
+                Button("Cancel", role: .cancel) { stopLinking() }
+            }
+    }
+
+    private func reloadAccount() async throws {
+        account = try await api.request(accountPath)
+    }
+
+    private func perform(_ operation: @escaping @MainActor () async throws -> Void) {
+        working = true
+        message = nil
+        Task {
+            defer { working = false }
+            do { try await operation() }
+            catch { message = error.localizedDescription }
+        }
+    }
+
+    private func begin(files: Bool) {
+        message = nil
+        linking = Task {
+            defer {
+                let session = browser
+                browser = nil
+                browserAnchor = nil
+                session?.cancel()
+                linking = nil
+            }
+            do {
+                let link: XCenterLink = try await api.send(accountPath + "/link", object: ["files": files])
+                try Task.checkCancellation()
+                guard link.url.scheme == "https", link.url.host == api.profile.url.host,
+                      link.url.port == api.profile.url.port, link.url.path.hasPrefix("/api/v1/account/xcenter/open/"),
+                      link.url.user == nil, link.url.password == nil,
+                      let window = UIApplication.shared.connectedScenes
+                        .compactMap({ $0 as? UIWindowScene })
+                        .filter({ $0.activationState == .foregroundActive })
+                        .compactMap(\.keyWindow).first else {
+                    throw APIError.message("The account sign-in browser is unavailable.")
+                }
+                attempt = link
+                let anchor = XCenterBrowserAnchor(window: window)
+                let session = ASWebAuthenticationSession(url: link.url, callbackURLScheme: nil) { _, _ in
+                    Task { @MainActor in
+                        if attempt?.id == link.id, browser != nil { stopLinking() }
+                    }
+                }
+                browserAnchor = anchor
+                browser = session
+                session.presentationContextProvider = anchor
+                guard session.start() else { throw APIError.message("Could not open the sign-in browser.") }
+
+                let deadline = Date().addingTimeInterval(600)
+                while Date() < deadline {
+                    try await Task.sleep(for: .seconds(2))
+                    let status: XCenterLinkStatus = try await api.request(accountPath + "/link/" + link.id)
+                    try Task.checkCancellation()
+                    if status.state == "ready" {
+                        proposedName = status.name
+                        showingConfirmation = true
+                        return
+                    }
+                    if status.state == "failed" { break }
+                }
+                throw APIError.message("Sign-in ended. Try connecting again.")
+            } catch is CancellationError {
+                // The existing Fetch session remains signed in.
+            } catch {
+                message = error.localizedDescription
+                stopLinking()
+            }
+        }
+    }
+
+    private func stopLinking() {
+        linking?.cancel()
+        guard let pending = attempt else { return }
+        attempt = nil
+        Task {
+            let _: EmptyResponse? = try? await api.request(accountPath + "/link/" + pending.id, method: "DELETE")
+        }
+    }
+
+    private func approveLink() {
+        guard let link = attempt else { return }
+        perform {
+            let _: EmptyResponse = try await api.request(accountPath + "/link/" + link.id, method: "POST")
+            attempt = nil
+            records = []
+            cursor = nil
+            try await reloadAccount()
+        }
+    }
+
+    private func setChoices(settings: Bool, history: Bool) {
+        perform {
+            let _: EmptyResponse = try await api.send(accountPath + "/choices", method: "PUT",
+                                                       object: ["settings": settings, "history": history])
+            if !history { records = []; cursor = nil }
+            try await reloadAccount()
+        }
+    }
+
+    private func loadPreferences() async throws {
+        let snapshot: XCenterPreferenceRecord = try await api.request(accountPath + "/preferences")
+        guard let preferences = snapshot.preferences else {
+            message = "No settings are saved to this account yet."
+            return
+        }
+        automaticUpdates = preferences.automaticUpdates
+        wifiOnly = preferences.wifiOnly
+        defaultPreset = preferences.defaultPreset
+        message = "Account settings applied."
+    }
+
+    private func writePreferences() async throws {
+        let snapshot: XCenterPreferenceRecord = try await api.request(accountPath + "/preferences")
+        let _: XCenterPreferenceRecord = try await api.send(accountPath + "/preferences", method: "PUT", object: [
+            "revision": snapshot.revision,
+            "preferences": ["automatic_updates": automaticUpdates, "wifi_only": wifiOnly, "default_preset": defaultPreset]
+        ])
+        message = "Settings saved to account."
+    }
+
+    private func syncHistory(cursor: String? = nil) async throws {
+        let body: [String: Any] = cursor.map { ["cursor": $0] } ?? [:]
+        let page: XCenterHistoryPage = try await api.send(accountPath + "/history", object: body)
+        let previous = cursor == nil ? [] : records
+        var combined = Dictionary(uniqueKeysWithValues: previous.map { ($0.id, $0) })
+        for record in page.records { combined[record.id] = record }
+        records = combined.values.sorted { $0.created > $1.created }
+        self.cursor = page.cursor
+        if page.moreToSync { message = "Some earlier downloads remain. Choose Sync history again to continue." }
     }
 }
