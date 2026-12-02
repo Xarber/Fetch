@@ -34,7 +34,13 @@ def configuration():
         or parsed.password or parsed.query or parsed.fragment or parsed.path != CALLBACK_PATH
     ):
         raise ValueError('Configure Fetch’s exact HTTPS X-Center ID callback')
-    return {name: config[name] for name in ('clientId', 'clientSecret', 'redirectUri')}
+    result = {name: config[name] for name in ('clientId', 'clientSecret', 'redirectUri')}
+    owner = config.get('ownerSubject')
+    if owner is not None:
+        if not isinstance(owner, str) or not owner or len(owner) > 255:
+            raise ValueError('Configure the verified Fetch owner subject')
+        result['ownerSubject'] = owner
+    return result
 
 
 def call(config, operation, **fields):

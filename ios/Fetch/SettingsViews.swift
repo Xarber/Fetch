@@ -83,8 +83,27 @@ struct ServerSetupView: View {
     @State private var pairing=false
     @State private var scanning=false
     @State private var busy=false
+    @State private var managedMode: Bool?
+    @State private var signInTask: Task<Void, Never>?
+    @State private var signInBrowser: ASWebAuthenticationSession?
+    @State private var signInAnchor: XCenterBrowserAnchor?
     var body: some View {
         Form {
+            if managedMode == true {
+                Section("Fetch") {
+                    Button("Sign in with X-Center ID", systemImage: "person.crop.circle") { startManagedSignIn() }
+                        .disabled(signInTask != nil)
+                    if signInTask != nil {
+                        ProgressView("Waiting for sign-in…")
+                        Button("Cancel sign-in") { signInTask?.cancel() }
+                    }
+                }
+            } else if AppStore.managedServer != nil && managedMode == nil {
+                Section {
+                    ProgressView("Checking sign-in…")
+                    Button("Retry") { Task { await checkMode() } }
+                }
+            } else {
             Section(AppStore.managedServer == nil ? "Self-hosted server" : "Fetch") {
                 if AppStore.managedServer == nil {
                 TextField("Name",text:$name)
@@ -118,10 +137,75 @@ struct ServerSetupView: View {
                 if busy { ProgressView("Connecting…") }
                 Text("Use a trusted HTTPS endpoint. Pairing challenges expire after three minutes and grant access to the personal media library without server administration.").font(.footnote).foregroundStyle(.secondary)
             }
-        }.navigationTitle("Connect a server")
+            }
+        }.navigationTitle(AppStore.managedServer == nil ? "Connect a server" : "Sign in")
+            .task { await checkMode() }
+            .onDisappear { signInTask?.cancel() }
             .onAppear { if let pairingLink { receivePairing(pairingLink) } }
             .sheet(isPresented:$scanning) { PairingScanner { value in scanning=false; receivePairing(value) } }
     }
+    private func checkMode() async {
+        guard AppStore.managedServer != nil, let api = store.api else { return }
+        do {
+            let mode: XCenterSignInMode = try await api.request("account/xcenter/sign-in-mode")
+            managedMode = mode.xcenterOnly
+        } catch { store.error = error.localizedDescription }
+    }
+
+    private func startManagedSignIn() {
+        guard let api = store.api else { return }
+        signInTask = Task {
+            defer {
+                let session = signInBrowser
+                signInBrowser = nil
+                signInAnchor = nil
+                session?.cancel()
+                signInTask = nil
+            }
+            do {
+                let link: XCenterSignInStart = try await api.request("account/xcenter/signin", method: "POST")
+                guard link.url.scheme == "https", link.url.host == api.profile.url.host,
+                      link.url.port == api.profile.url.port, link.url.user == nil, link.url.password == nil,
+                      link.url.path.hasPrefix("/api/v1/account/xcenter/open/"),
+                      let window = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
+                        .filter({ $0.activationState == .foregroundActive }).compactMap(\.keyWindow).first else {
+                    throw APIError.message("The account sign-in browser is unavailable.")
+                }
+                try Task.checkCancellation()
+                let anchor = XCenterBrowserAnchor(window: window)
+                let browser = ASWebAuthenticationSession(url: link.url, callbackURLScheme: nil) { _, _ in
+                    Task { @MainActor in
+                        if signInBrowser != nil { signInTask?.cancel() }
+                    }
+                }
+                signInAnchor = anchor
+                signInBrowser = browser
+                browser.presentationContextProvider = anchor
+                guard browser.start() else { throw APIError.message("Could not open X-Center ID.") }
+                let deadline = Date().addingTimeInterval(600)
+                while Date() < deadline {
+                    try await Task.sleep(for: .seconds(2))
+                    let result: XCenterSignInResult = try await api.send(
+                        "account/xcenter/signin/" + link.id, object: ["proof": link.proof]
+                    )
+                    try Task.checkCancellation()
+                    if result.state == "denied" {
+                        throw APIError.message("This X-Center ID does not own the Fetch library.")
+                    }
+                    if result.state == "failed" { break }
+                    if result.state == "ready", let token = result.token {
+                        try Keychain.save(token, for: api.profile.id)
+                        await store.refresh()
+                        dismiss()
+                        return
+                    }
+                }
+                throw APIError.message("Sign-in ended. Try again.")
+            } catch is CancellationError {
+            } catch { store.error = error.localizedDescription }
+        }
+    }
+
     private func receivePairing(_ value:String) {
         guard let components=URLComponents(string:value), components.scheme=="fetch", components.host=="pair",
               let server=components.queryItems?.first(where:{$0.name=="server"})?.value,
@@ -134,6 +218,9 @@ struct ServerSetupView: View {
         address=server; challenge=code; pairing=true
     }
 }
+private struct XCenterSignInMode: Decodable { let xcenterOnly: Bool }
+private struct XCenterSignInStart: Decodable { let id: String; let proof: String; let url: URL }
+private struct XCenterSignInResult: Decodable { let state: String; let token: String? }
 struct DiagnosticsView: View {
     @Environment(AppStore.self) private var store
     @State private var text="Checking…"
@@ -353,6 +440,7 @@ private struct XCenterAccountSection: View {
     @AppStorage("wifiOnly") private var wifiOnly = false
     @AppStorage("defaultPreset") private var defaultPreset = "compatible"
     @State private var available = false
+    @State private var managedLogin = false
     @State private var account = XCenterAccount(linked: false)
     @State private var browser: ASWebAuthenticationSession?
     @State private var browserAnchor: XCenterBrowserAnchor?
@@ -396,7 +484,7 @@ private struct XCenterAccountSection: View {
                 Link(destination: URL(string: "https://id.xcenter.it/")!) {
                     Label("Manage X-Center ID", systemImage: "arrow.up.right")
                 }
-                if account.linked {
+                if account.linked && !managedLogin {
                     Button("Disconnect from Fetch", role: .destructive) {
                         perform {
                             let _: EmptyResponse = try await api.request(accountPath, method: "DELETE")
@@ -448,6 +536,9 @@ private struct XCenterAccountSection: View {
                       let status: XCenterAvailability = try? await api.request(accountPath + "/available"),
                       status.available else { return }
                 available = true
+                if let mode: XCenterSignInMode = try? await api.request(accountPath + "/sign-in-mode") {
+                    managedLogin = mode.xcenterOnly
+                }
                 try? await reloadAccount()
             }
             .onDisappear { stopLinking() }

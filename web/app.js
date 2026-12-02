@@ -19,6 +19,8 @@ function sessionHeaders() {
     return { 'X-Fetch-Web': '1', ...(token && token !== restoredSession ? { Authorization: `Bearer ${token}` } : {}) };
 }
 let accountAvailable = false;
+let xcenterOnly = false;
+let signInModeReady = !managed;
 let account = { linked: false };
 let attempt = null;
 let pendingBrowser = null;
@@ -48,8 +50,8 @@ function button(label, run, cls = 'button') { const b = node('button', label, cl
     b.prepend(icon(meaning)); b.onclick = () => { b.disabled = true; Promise.resolve().then(run).catch(e => toast(String(e.message ?? e))).finally(() => { b.disabled = false; }); }; return b; }
 async function api(path, method = 'GET', body) {
     if (!token && path !== 'auth/login') {
-        $('login-dialog').hidden = false;
-        $('login-dialog').showModal();
+        if (signInModeReady && !xcenterOnly)
+            $('login-dialog').showModal();
         throw new Error('Connect to your server first.');
     }
     const response = await fetch(`/api/v1/${path}`, { method, headers: { 'Content-Type': 'application/json', ...sessionHeaders() }, body: body === undefined ? undefined : JSON.stringify(body), cache: 'no-store' });
@@ -64,7 +66,7 @@ async function api(path, method = 'GET', body) {
     }
     return result;
 }
-function connected(online) { $('connection-dot').classList.toggle('online', online); $('connection-label').textContent = online ? 'Server connected' : 'Not connected'; actionLabel($('session-button'), token ? 'Sign out' : managed ? 'Sign in' : 'Connect server', token ? 'logout' : managed ? 'shield' : 'server'); }
+function connected(online) { $('connection-dot').classList.toggle('online', online); $('connection-label').textContent = online ? 'Server connected' : 'Not connected'; actionLabel($('session-button'), token ? 'Sign out' : xcenterOnly ? 'Sign in with X-Center ID' : managed ? 'Sign in' : 'Connect server', token ? 'logout' : managed ? 'shield' : 'server'); }
 function navigate(target) {
     if (target === 'ideas' && !developer)
         return;
@@ -267,6 +269,12 @@ if (!$("product").hidden)
 document.querySelectorAll('[data-close]').forEach(e => e.onclick = () => $(e.dataset.close ?? '').close());
 $('session-button').onclick = () => { if (token) {
     void api('auth/logout', 'POST').finally(() => { token = ''; jobs = []; resetAccount(); connected(false); renderJobs(); });
+}
+else if (!signInModeReady) {
+    toast('Sign-in is unavailable. Reload to try again.');
+}
+else if (xcenterOnly) {
+    void startManagedSignIn().catch(error => toast(error.message));
 }
 else
     $('login-dialog').showModal(); };
@@ -716,7 +724,7 @@ function renderAccount() {
             actions.append(button(account.linked ? 'Reconnect X-Center ID' : 'Connect X-Center ID', () => startAccountLink(!!account.can_save_files), 'button primary'));
         if (account.linked && !account.can_save_files && !account.reconnect)
             actions.append(button('Enable saving to Files', () => startAccountLink(true)));
-        if (account.linked)
+        if (account.linked && !xcenterOnly)
             actions.append(button('Disconnect', async () => {
                 await api(accountPath, 'DELETE');
                 if (token === restoredSession) {
@@ -768,6 +776,64 @@ for (const id of ['sync-settings', 'sync-history'])
             controls.forEach(control => { control.disabled = false; });
         }
     });
+async function startManagedSignIn() {
+    const opened = window.open('about:blank', '_blank');
+    if (!opened)
+        throw new Error('Allow the X-Center ID sign-in tab and try again.');
+    opened.opener = null;
+    const trigger = $('session-button');
+    trigger.disabled = true;
+    try {
+        const base = `/api/v1/${accountPath}/signin`;
+        const start = await fetch(base, { method: 'POST', cache: 'no-store' });
+        if (!start.ok)
+            throw new Error('Could not start X-Center ID sign-in.');
+        const link = await start.json();
+        const url = new URL(link.url);
+        if (url.origin !== location.origin || !url.pathname.startsWith('/api/v1/account/xcenter/open/')) {
+            throw new Error('The sign-in address is unavailable.');
+        }
+        opened.location.replace(url);
+        const deadline = Date.now() + 600_000;
+        while (Date.now() < deadline) {
+            await new Promise(resolve => setTimeout(resolve, 1500));
+            const response = await fetch(`${base}/${encodeURIComponent(link.id)}`, {
+                method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Fetch-Web': '1' },
+                body: JSON.stringify({ proof: link.proof }), cache: 'no-store',
+            });
+            if (!response.ok)
+                break;
+            const result = await response.json();
+            if (result.state === 'denied')
+                throw new Error('This X-Center ID does not own the Fetch library.');
+            if (result.state === 'ready') {
+                token = restoredSession;
+                await refresh();
+                await refreshAccount();
+                return;
+            }
+            if (result.state === 'failed' || opened.closed)
+                break;
+        }
+        throw new Error('X-Center ID sign-in ended. Try again.');
+    }
+    finally {
+        opened.close();
+        trigger.disabled = false;
+    }
+}
+void fetch(`/api/v1/${accountPath}/sign-in-mode`, { cache: 'no-store' })
+    .then(response => {
+    if (!response.ok)
+        throw new Error('Sign-in mode unavailable');
+    return response.json();
+})
+    .then((mode) => {
+    signInModeReady = true;
+    xcenterOnly = mode.xcenter_only === true;
+    if (xcenterOnly)
+        connected(!!token);
+}).catch(() => { });
 void fetch(`/api/v1/${accountPath}/available`, { cache: 'no-store' })
     .then(async (response) => { if (response.ok)
     accountAvailable = (await response.json()).available === true; })

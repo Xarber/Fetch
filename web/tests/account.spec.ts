@@ -35,3 +35,14 @@ test('restored account session, settings and sign-out at phone width', async ({ 
  await expect(page.getByText('Sign in to Fetch to connect your account.')).toBeVisible();
  await context.close();
 });
+
+test('managed workspace offers only X-Center ID sign-in', async ({ page }) => {
+ await page.route('**/api/v1/account/xcenter/sign-in-mode', route => route.fulfill({ json: { xcenter_only: true } }));
+ await page.route('**/api/v1/account/xcenter/signin', route => route.fulfill({ status: 503, json: {} }));
+ await page.goto('/#app');
+ const signIn = page.getByRole('button', { name: 'Sign in with X-Center ID', exact: true });
+ await expect(signIn).toHaveCount(1);
+ await signIn.click();
+ await expect(page.getByText('Could not start X-Center ID sign-in.')).toBeVisible();
+ await expect(page.getByRole('dialog')).not.toBeVisible();
+});

@@ -23,6 +23,7 @@ from .db import init, connect, job_dict, transition
 from .models import Inspect, Selection, CreateJob, Batch, Login, Pair, Priority, Settings, Preset, PairStart
 from .security import digest, validate_url, safe_name
 from .xcenter_account import clear_web_session, routes as xcenter_routes, web_session_cookie
+from . import xcenter_sdk
 
 hasher = PasswordHasher()
 rate = defaultdict(deque)
@@ -58,7 +59,7 @@ async def guard(request: Request, call_next):
         if length > 128*1024 or request.headers.get('transfer-encoding'):
             from fastapi.responses import JSONResponse
             return JSONResponse({'detail':'Request body too large or unbounded'},413)
-        if request.url.path.endswith(('/login','/complete','/inspect')):
+        if request.url.path.endswith(('/login','/complete','/inspect','/signin')):
             key = (request.client.host,request.url.path)
             q = rate[key]; now = time.monotonic()
             while q and q[0] < now-60: q.popleft()
@@ -111,6 +112,8 @@ def health(): return {'status':'ok','api_version':1}
 
 @app.post('/api/v1/auth/login')
 def login(body: Login):
+    if (xcenter_sdk.configuration() or {}).get('ownerSubject'):
+        raise HTTPException(410, 'Fetch uses X-Center ID sign-in.')
     with connect() as db: row = db.execute('SELECT * FROM users WHERE id=?',(body.username,)).fetchone()
     try:
         # Check a dummy hash for unknown users to avoid obvious account timing leaks.

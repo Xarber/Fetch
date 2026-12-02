@@ -183,3 +183,46 @@ def test_upload_reuses_transfer_after_interruption(accounts, auth, linked_device
         with connect() as db:
             db.execute('DELETE FROM xid_uploads WHERE job=?', (job,))
             db.execute('DELETE FROM jobs WHERE id=?', (job,))
+
+
+@pytest.mark.parametrize('issuer_subject', ['fetch-owner', 'different-account'])
+def test_managed_sign_in_rejects_password_and_binds_library(accounts, monkeypatch, issuer_subject):
+    import json
+    import os
+    from pathlib import Path
+
+    path = Path(os.environ['FETCH_XID_CONFIG'])
+    config = json.loads(path.read_text())
+    path.write_text(json.dumps({**config, 'ownerSubject': 'fetch-owner'}))
+
+    def provider(config, operation, **fields):
+        if operation == 'begin':
+            assert 'offline_access' in config['scopes']
+            return {'url': 'https://id.xcenter.it/auth', 'transaction': {'state': 'managed-state'}}
+        assert operation == 'complete'
+        return {
+            'identity': {'sub': issuer_subject, 'name': 'Fixture'},
+            'tokens': {'access_token': 'fixture', 'expires_in': 600, 'scope': 'openid app_data'},
+        }
+
+    monkeypatch.setattr(xcenter_sdk, 'call', provider)
+    assert accounts.get(PREFIX + '/sign-in-mode').json() == {'xcenter_only': True}
+    assert accounts.post('/api/v1/auth/login', json={
+        'username': 'admin', 'password': os.environ['FETCH_ADMIN_PASSWORD'], 'device_name': 'test'
+    }).status_code == 410
+    start = accounts.post(PREFIX + '/signin').json()
+    path = PREFIX + '/signin/' + start['id']
+    proof = {'proof': start['proof']}
+    assert accounts.post(path, json=proof).json() == {'state': 'pending'}
+    assert accounts.get(urlparse(start['url']).path, follow_redirects=False).status_code == 303
+    assert accounts.get(CALLBACK + '?state=managed-state&code=fixture').status_code == 200
+    assert accounts.post(path, json={'proof': 'z' * 40}).status_code == 404
+    response = accounts.post(path, json=proof, headers={'X-Fetch-Web': '1'})
+    allowed = issuer_subject == 'fetch-owner'
+    assert response.json() == {'state': 'ready' if allowed else 'denied'}
+    assert accounts.post(path, json=proof).status_code == 404
+    assert accounts.get('/api/v1/auth/session', headers={'X-Fetch-Web': '1'}).status_code == (200 if allowed else 401)
+    if allowed:
+        assert 'HttpOnly' in response.headers['set-cookie']
+        assert 'Max-Age' not in response.headers['set-cookie']
+        assert accounts.post('/api/v1/auth/logout', headers={'X-Fetch-Web': '1'}).status_code == 204

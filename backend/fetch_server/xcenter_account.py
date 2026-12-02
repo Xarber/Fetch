@@ -40,6 +40,10 @@ class LinkRequest(BaseModel):
     files: bool = False
 
 
+class SignInPickup(BaseModel):
+    proof: Annotated[str, Field(min_length=30, max_length=80)]
+
+
 class Choices(BaseModel):
     settings: bool
     history: bool
@@ -156,6 +160,65 @@ def routes(require_device, own_job):
     @router.get(PREFIX + '/available')
     def available():
         return {'available': sdk.configuration() is not None}
+
+    @router.get(PREFIX + '/sign-in-mode')
+    def sign_in_mode():
+        return {'xcenter_only': bool((sdk.configuration() or {}).get('ownerSubject'))}
+
+    @router.post(PREFIX + '/signin', status_code=201)
+    def sign_in(config=Depends(configured)):
+        if not config.get('ownerSubject'):
+            raise HTTPException(404, 'X-Center ID sign-in is unavailable on this server.')
+        ident, proof, device = (secrets.token_urlsafe(32) for _ in range(3))
+        expires = time.time() + 600
+        key = digest(ident)
+        with connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            db.execute("DELETE FROM devices WHERE name='X-Center ID pending' AND expires<=?", (time.time(),))
+            db.execute('INSERT INTO devices VALUES(?,?,?,?,?,?)',
+                       (device, 'admin', 'X-Center ID pending', digest(secrets.token_urlsafe(40)), 0, expires))
+            db.execute("INSERT INTO xid_attempts(id,device,phase,expires) VALUES(?,?,'start',?)", (key, device, expires))
+            db.execute('INSERT INTO xid_signins VALUES(?,?)', (key, digest(proof)))
+        origin = urlsplit(config['redirectUri']).netloc
+        return {'id': ident, 'proof': proof, 'url': f'https://{origin}{PREFIX}/open/{ident}'}
+
+    @router.post(PREFIX + '/signin/{ident}')
+    def pick_up(ident: str, body: SignInPickup, request: Request, response: Response, config=Depends(configured)):
+        if not config.get('ownerSubject'):
+            raise HTTPException(404, 'X-Center ID sign-in is unavailable on this server.')
+        with connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute(
+                'SELECT a.* FROM xid_attempts a JOIN xid_signins s ON s.attempt=a.id '
+                'WHERE a.id=? AND s.pickup=? AND a.expires>?',
+                (digest(ident), digest(body.proof), time.time()),
+            ).fetchone()
+            if not row:
+                raise HTTPException(404, 'Sign-in expired. Start again from Fetch.')
+            if row['phase'] == 'failed':
+                db.execute('DELETE FROM devices WHERE id=?', (row['device'],))
+                return {'state': 'failed'}
+            if row['phase'] != 'ready':
+                return {'state': 'pending'}
+            record = sdk.unseal(config, row['id'], row['result'])
+            if not secrets.compare_digest(record['sub'].encode(), config['ownerSubject'].encode()):
+                db.execute('DELETE FROM devices WHERE id=?', (row['device'],))
+                return {'state': 'denied'}
+            tokens = record['tokens']
+            persistent = bool(tokens.get('refresh'))
+            expires = time.time() + LINK_IDLE if persistent else tokens['expires']
+            bearer = secrets.token_urlsafe(40)
+            db.execute("UPDATE devices SET name='X-Center ID',token=?,admin=1,expires=? WHERE id=?",
+                       (digest(bearer), expires, row['device']))
+            identity = json.dumps({'sub': record['sub'], 'name': record['name']})
+            db.execute('INSERT INTO xid_links(device,identity,tokens,idle) VALUES(?,?,?,?)',
+                       (row['device'], identity, sdk.seal(config, row['device'], tokens), expires))
+            db.execute('DELETE FROM xid_attempts WHERE id=?', (row['id'],))
+        if request.headers.get(WEB_HEADER) == '1':
+            response.set_cookie(SESSION_COOKIE, bearer, max_age=LINK_IDLE if persistent else None,
+                                path='/', secure=True, httponly=True, samesite='strict')
+            return {'state': 'ready'}
+        return {'state': 'ready', 'token': bearer, 'expires': expires}
 
     @router.get(PREFIX + '')
     def account(device=Depends(require_device), config=Depends(configured)):
@@ -289,6 +352,8 @@ def routes(require_device, own_job):
             if row['phase'] != 'ready':
                 raise HTTPException(409, 'Sign-in has not completed.')
             result = sdk.unseal(config, row['id'], row['result'])
+            if config.get('ownerSubject') and result['sub'] != config['ownerSubject']:
+                raise HTTPException(403, 'Use the X-Center ID account that owns this Fetch library.')
             previous = db.execute('SELECT * FROM xid_links WHERE device=?', (device['id'],)).fetchone()
             same = previous and json.loads(previous['identity'])['sub'] == result['sub']
             identity = json.dumps({'sub': result['sub'], 'name': result['name']})
