@@ -9,6 +9,7 @@ test('restored account session, settings and sign-out at phone width', async ({ 
   const request = route.request();
   const path = new URL(request.url()).pathname.replace('/api/v1/', '');
   if (path === 'account/xcenter/available') return route.fulfill({ json: { available: true } });
+  if (path === 'account/xcenter/sign-in-mode') return route.fulfill({ json: { xcenter_only: true } });
   if (!authenticated) return route.fulfill({ status: 401, json: { detail: 'Sign in again' } });
   expect(request.headers()['x-fetch-web']).toBe('1');
   expect(request.headers()['authorization']).toBeUndefined();
