@@ -404,6 +404,7 @@ struct XCenterAccount: Decodable {
     var hasPicture: Bool?
     var settings: Bool?
     var history: Bool?
+    var files: Bool?
     var canSync: Bool?
     var canSaveFiles: Bool?
     var reconnect: Bool?
@@ -523,6 +524,10 @@ private struct XCenterAccountSection: View {
                     Toggle("Sync download history", isOn: Binding(
                         get: { account.history == true },
                         set: { setChoices(settings: account.settings == true, history: $0) }
+                    ))
+                    Toggle("Back up completed files to X-Center Files", isOn: Binding(
+                        get: { account.files == true },
+                        set: { setChoices(settings: account.settings == true, history: account.history == true, files: $0) }
                     ))
                     if account.settings == true {
                         Picker("Default download format", selection: $defaultPreset) {
@@ -670,10 +675,11 @@ private struct XCenterAccountSection: View {
         }
     }
 
-    private func setChoices(settings: Bool, history: Bool) {
+    private func setChoices(settings: Bool, history: Bool, files: Bool? = nil) {
         perform {
-            let _: EmptyResponse = try await api.send(accountPath + "/choices", method: "PUT",
-                                                       object: ["settings": settings, "history": history])
+            var choices = ["settings": settings, "history": history]
+            if let files { choices["files"] = files }
+            let _: EmptyResponse = try await api.send(accountPath + "/choices", method: "PUT", object: choices)
             if !history { records = []; cursor = nil }
             try await reloadAccount()
         }

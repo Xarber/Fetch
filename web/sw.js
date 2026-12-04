@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-const CACHE='fetch-shell-cd92df4820355b11';
-const APP_SCRIPT='/app.js?v=b237f0c91202fcdf';
+const CACHE='fetch-shell-41fe5bb2ae88b336';
+const APP_SCRIPT='/app.js?v=7fb9a417e1440577';
 const SHELL=['/','/index.html','/style.css','/design.css','/icons.js','/motion.js','/presentation.css','/presentation.js','/guide/','/guide/index.html','/screenshots/dashboard-desktop.png','/screenshots/dashboard-mobile.png',APP_SCRIPT,'/xcenter/account-overview.js','/xcenter/urls.js','/xcenter/xcenter-id-mark.png','/manifest.webmanifest','/release.json','/icon.svg','/icon-192.png','/icon-512.png','/icon-maskable.png','/apple-touch-icon.png'];
 self.addEventListener('install',e=>e.waitUntil(caches.open(CACHE).then(cache=>cache.addAll(SHELL))));
 self.addEventListener('activate',e=>e.waitUntil(caches.keys().then(keys=>Promise.all(keys.filter(k=>k.startsWith('fetch-shell-')&&k!==CACHE).map(k=>caches.delete(k)))).then(()=>self.clients.claim())));

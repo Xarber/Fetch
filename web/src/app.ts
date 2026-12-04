@@ -17,7 +17,7 @@ if (managed) {
  actionLabel($('login-submit'), 'Sign in', 'shield');
  actionLabel($('session-button'), 'Sign in', 'shield');
 }
-type Account = {linked:boolean; client_id?:string; name?:string; username?:string; given_name?:string; family_name?:string; has_picture?:boolean; settings?:boolean; history?:boolean; can_sync?:boolean; can_save_files?:boolean; stays_signed_in?:boolean; reconnect?:boolean};
+type Account = {linked:boolean; client_id?:string; name?:string; username?:string; given_name?:string; family_name?:string; has_picture?:boolean; settings?:boolean; history?:boolean; files?:boolean; can_sync?:boolean; can_save_files?:boolean; stays_signed_in?:boolean; reconnect?:boolean};
 type Preferences = {automatic_updates:boolean; wifi_only:boolean; default_preset:'compatible'|'best'|'audio'};
 type PreferenceRecord = {revision:number; preferences:Preferences|null};
 type HistoryRecord = {id:string;title:string;created:number;size:number|null;state?:string};
@@ -39,6 +39,8 @@ let lastHistorySync = 0;
 let pictureVersion = 0;
 let accountPhoto: string | undefined;
 let lastPresetSync = 0;
+let backingUpFile = false;
+let lastFileBackup = 0;
 let presetSyncCursor: string | undefined;
 let lastAccountRefresh = 0;
 const accountRecords = new Map<string, HistoryRecord>();
@@ -105,7 +107,7 @@ function renderJobs(){
   if(focused?.job&&focused.label)container.querySelector<HTMLButtonElement>(`[data-job-id="${CSS.escape(focused.job)}"] button[data-label="${CSS.escape(focused.label)}"]`)?.focus({preventScroll:true});
  }
 }
-async function refresh(){if(!token)return;try{jobs=await api<Job[]>('downloads');const status=await api<{storage:{free:number};worker_online:boolean}>('status');$('stat-storage').textContent=bytes(status.storage.free);connected(true);if(!status.worker_online)$('connection-label').textContent='Worker offline';renderJobs();void syncAccountHistory();void syncAccountPresets();if(accountAvailable&&Date.now()-lastAccountRefresh>=60000)void refreshAccount().catch(()=>{});}catch{connected(false);}}
+async function refresh(){if(!token)return;try{jobs=await api<Job[]>('downloads');const status=await api<{storage:{free:number};worker_online:boolean}>('status');$('stat-storage').textContent=bytes(status.storage.free);connected(true);if(!status.worker_online)$('connection-label').textContent='Worker offline';renderJobs();void syncAccountHistory();void syncAccountPresets();void backUpAccountFile();if(accountAvailable&&Date.now()-lastAccountRefresh>=60000)void refreshAccount().catch(()=>{});}catch{connected(false);}}
 function downloadJSON(value:unknown,name:string){const a=node('a');const url=URL.createObjectURL(new Blob([JSON.stringify(value,null,2)],{type:'application/json'}));a.href=url;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(url),2000);}
 async function saveFile(job:Job){
  const ticket=await api<{id:string;token:string;path:string;size:number;sha256:string;filename:string}>(`downloads/${job.id}/transfer`,'POST');
@@ -296,7 +298,7 @@ function resetAccount() {
  pictureVersion++;
  if (accountPhoto) URL.revokeObjectURL(accountPhoto);
  accountPhoto=undefined;
- lastPresetSync=0; lastAccountRefresh=0; presetSyncCursor=undefined;
+ lastPresetSync=0; lastFileBackup=0; lastAccountRefresh=0; presetSyncCursor=undefined;
  accountRecords.clear();
  historyCursor = undefined;
  renderAccount();
@@ -314,6 +316,7 @@ async function refreshAccount() {
  if (changedProfile) void showAccountPicture();
  if (value.history && !hadHistory) void syncAccountHistory();
  if (account.settings && !account.reconnect) { void restoreAccountPreset(); void syncAccountPresets(); }
+ void backUpAccountFile();
  renderJobs();
 }
 async function startAccountLink(files: boolean) {
@@ -397,6 +400,14 @@ async function restoreAccountPreset() {
   localStorage.setItem('fetch.default-preset', localPreset());
  } catch { /* Keep the local preference when account storage is unavailable. */ }
 }
+async function backUpAccountFile() {
+ if (!account.files || account.reconnect || backingUpFile || Date.now()-lastFileBackup<60_000) return;
+ backingUpFile=true;
+ lastFileBackup=Date.now();
+ try { await api(`${accountPath}/file-backup`,'POST'); }
+ catch (error) { if(account.files && token) toast((error as Error).message); }
+ finally { backingUpFile=false; }
+}
 async function syncAccountPresets() {
  if (!account.settings || account.reconnect || Date.now()-lastPresetSync<60000) return;
  lastPresetSync=Date.now();
@@ -473,6 +484,7 @@ function renderAccount() {
  }
  input('sync-settings').checked = !!account.settings;
  input('sync-history').checked = !!account.history;
+ input('sync-files').checked = !!account.files;
  $('settings-sync-actions').replaceChildren();
  if (account.settings) {
   $('settings-sync-actions').append(
@@ -493,13 +505,14 @@ function renderAccount() {
  }
  renderAccountHistory();
 }
-for (const id of ['sync-settings','sync-history']) input(id).addEventListener('change', async () => {
+for (const id of ['sync-settings','sync-history','sync-files']) input(id).addEventListener('change', async () => {
  const settings = input('sync-settings');
  const history = input('sync-history');
- const controls = [settings, history];
+ const files = input('sync-files');
+ const controls = [settings, history, files];
  controls.forEach(control => { control.disabled = true; });
  try {
-  await api(`${accountPath}/choices`, 'PUT', {settings:settings.checked,history:history.checked});
+  await api(`${accountPath}/choices`, 'PUT', {settings:settings.checked,history:history.checked,files:files.checked});
   await refreshAccount();
  } catch (error) {
   renderAccount();

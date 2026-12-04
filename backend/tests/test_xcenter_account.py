@@ -270,3 +270,55 @@ def test_history_reexports_changed_states_and_merges_private_presets(accounts, a
             db.execute('DELETE FROM xid_record_receipts WHERE record IN (?,?)', (job_id, preset_id))
             db.execute('DELETE FROM jobs WHERE id=?', (job_id,))
             db.execute('DELETE FROM presets WHERE id=?', (preset_id,))
+
+
+def test_private_file_backup_requires_opt_in_and_deduplicates(accounts, auth, linked_device, monkeypatch):
+    from hashlib import sha256
+    import time
+    from uuid import uuid4
+
+    from fetch_server.config import DATA
+    from fetch_server.db import connect
+
+    job = str(uuid4())
+    relative = 'jobs/' + job + '/file.mp4'
+    path = DATA / relative
+    path.parent.mkdir(parents=True)
+    artifact = b'private account backup fixture'
+    path.write_bytes(artifact)
+    checksum = sha256(artifact).hexdigest()
+    now = time.time()
+    with connect() as db:
+        db.execute("""INSERT INTO jobs(id,owner,inspection,title,selection,state,created,updated,request_key,file,size,sha256)
+                      VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                   (job, 'admin', 'test', 'Fixture', '{}', 'ready', now, now, job, relative, len(artifact), checksum))
+    operations = []
+
+    def provider(config, operation, **fields):
+        if operation == 'refresh':
+            return {'access_token': 'fixture', 'expires_in': 600, 'scope': 'openid app_data'}
+        assert fields['appPrivate'] is True
+        operations.append(operation)
+        if operation == 'upload_start':
+            return {'id': 'private-transfer'}
+        assert fields['uploadId'] == 'private-transfer'
+        assert fields['sha256'] == checksum
+        return {'id': 'private-file', 'size': len(artifact), 'sha256': checksum}
+
+    monkeypatch.setattr(xcenter_sdk, 'call', provider)
+    try:
+        assert accounts.post(PREFIX + '/file-backup', headers=auth).status_code == 403
+        assert operations == []
+        assert accounts.put(PREFIX + '/choices', headers=auth, json={
+            'settings': True, 'history': True, 'files': True,
+        }).status_code == 204
+        assert accounts.get(PREFIX, headers=auth).json()['files'] is True
+        saved = accounts.post(PREFIX + '/file-backup', headers=auth)
+        assert saved.json()['file']['sha256'] == checksum
+        assert accounts.post(PREFIX + '/file-backup', headers=auth).json() == {'file': None}
+        assert operations == ['upload_start', 'upload']
+    finally:
+        with connect() as db:
+            db.execute('DELETE FROM xid_file_backups WHERE job=?', (job,))
+            db.execute('DELETE FROM xid_file_backup_choices')
+            db.execute('DELETE FROM jobs WHERE id=?', (job,))

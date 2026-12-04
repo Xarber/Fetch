@@ -8,7 +8,7 @@ const root = process.env.FETCH_XID_SDK;
 const sdk = await import(pathToFileURL(resolve(root, 'packages/server/index.js')));
 const { operation, config, ...input } = JSON.parse(await new Response(process.stdin).text());
 
-async function upload(client, { path, name, size, sha256, uploadId }) {
+async function upload(files, { path, name, size, sha256, uploadId, appPrivate }) {
   const file = await open(path, 'r');
   try {
     const stat = await file.stat();
@@ -16,7 +16,7 @@ async function upload(client, { path, name, size, sha256, uploadId }) {
     const hash = createHash('sha256');
     for await (const chunk of file.createReadStream({ autoClose: false })) hash.update(chunk);
     if (hash.digest('hex') !== sha256) throw new Error('Artifact checksum changed');
-    const saved = await client.files.uploadChunks({ name, size }, async (position, length) => {
+    const saved = await files.uploadChunks({ name, size, ...(appPrivate ? { browseable: true } : {}) }, async (position, length) => {
       const chunk = Buffer.alloc(length);
       let filled = 0;
       while (filled < length) {
@@ -26,7 +26,7 @@ async function upload(client, { path, name, size, sha256, uploadId }) {
       }
       return chunk.toString('base64');
     }, { id: uploadId, signal: AbortSignal.timeout(105_000) });
-    const entry = await client.files.get(saved.id, { signal: AbortSignal.timeout(8_000) });
+    const entry = await files.get(saved.id, { signal: AbortSignal.timeout(8_000) });
     if (entry.size !== size || entry.sha256 !== sha256) throw new Error('Saved file integrity is unverified');
     return { id: entry.id, name: entry.name, size, sha256 };
   } finally {
@@ -77,8 +77,12 @@ async function run() {
       }
       return client.records.list(collection, { cursor: input.cursor, signal });
     }
-    case 'upload_start': return client.files.transfers.start({ name: input.name, size: input.size }, { signal });
-    case 'upload': return upload(client, input);
+    case 'upload_start': {
+      const files = input.appPrivate ? client.appFiles : client.files;
+      const options = {name:input.name,size:input.size,...(input.appPrivate ? {browseable:true} : {})};
+      return files.transfers.start(options, {signal});
+    }
+    case 'upload': return upload(input.appPrivate ? client.appFiles : client.files, input);
     default: throw new Error('Unknown operation');
   }
 }

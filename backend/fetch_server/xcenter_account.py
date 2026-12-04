@@ -49,6 +49,7 @@ class SignInPickup(BaseModel):
 class Choices(BaseModel):
     settings: bool
     history: bool
+    files: bool | None = None
 
 
 class Preferences(BaseModel):
@@ -249,15 +250,18 @@ def routes(require_device, own_job):
     def account(device=Depends(require_device), config=Depends(configured)):
         with connect() as db:
             link = db.execute('SELECT * FROM xid_links WHERE device=? AND idle>?', (device['id'], time.time())).fetchone()
-        if not link:
-            return {'linked': False}
+            if not link:
+                return {'linked': False}
+            identity = json.loads(link['identity'])
+            backup = db.execute('SELECT enabled FROM xid_file_backup_choices WHERE subject=?',
+                                (digest(identity['sub']),)).fetchone()
         tokens = sdk.unseal(config, device['id'], link['tokens'])
-        identity = json.loads(link['identity'])
         return {
             'linked': True, 'client_id': config['clientId'], 'name': identity['name'], 'settings': bool(link['settings']),
             'username': identity.get('username'), 'given_name': identity.get('given_name'),
             'family_name': identity.get('family_name'), 'has_picture': bool(identity.get('has_picture')),
             'history': bool(link['history']), 'can_sync': 'app_data' in tokens['scopes'],
+            'files': bool(backup and backup['enabled'] and 'app_data' in tokens['scopes']),
             'stays_signed_in': bool(tokens.get('refresh')),
             'can_save_files': 'files_write' in tokens['scopes'],
             'reconnect': not tokens.get('refresh') and tokens['expires'] <= time.time(),
@@ -426,13 +430,15 @@ def routes(require_device, own_job):
             if not link:
                 raise HTTPException(409, 'Connect X-Center ID first.')
             tokens = sdk.unseal(config, device['id'], link['tokens'])
-            if (body.settings or body.history) and 'app_data' not in tokens['scopes']:
+            if (body.settings or body.history or body.files) and 'app_data' not in tokens['scopes']:
                 raise HTTPException(403, 'Grant private app storage through X-Center ID.')
             db.execute('UPDATE xid_links SET settings=?,history=? WHERE device=?', (body.settings, body.history, device['id']))
             subject = digest(json.loads(link['identity'])['sub'])
             db.execute('INSERT OR REPLACE INTO xid_sync_choices VALUES(?,?,?)', (subject, body.settings, body.history))
             db.execute("UPDATE xid_links SET settings=?,history=? WHERE json_extract(identity,'$.sub')=?",
                        (body.settings, body.history, json.loads(link['identity'])['sub']))
+            if body.files is not None:
+                db.execute('INSERT OR REPLACE INTO xid_file_backup_choices VALUES(?,?)', (subject, body.files))
 
     @router.get(PREFIX + '/preferences')
     def get_preferences(device=Depends(require_device), config=Depends(configured)):
@@ -514,41 +520,70 @@ def routes(require_device, own_job):
                            ((device['owner'], subject, 'presets', row['id'], '1') for row in rows[:25]))
         return {'cursor': page.get('nextCursor'), 'more_to_sync': len(rows) > 25}
 
-    @router.post(PREFIX + '/files/{job_id}', status_code=201)
-    def upload(job_id: UUID, device=Depends(require_device), config=Depends(configured)):
-        row = own_job(str(job_id), device)
+    def upload_file(row, device, config, token, subject, backup=False):
         if row['state'] != 'ready' or not row['file'] or not row['sha256']:
             raise HTTPException(409, 'The completed download is unavailable.')
+        job_id = row['id']
         path = (DATA / row['file']).resolve()
         if not path.is_relative_to(DATA / 'jobs' / str(job_id)) or not path.is_file():
             raise HTTPException(410, 'The completed file is unavailable.')
         if not UPLOAD_SLOTS.acquire(blocking=False):
             raise HTTPException(429, 'Another file is being saved. Please try again.')
         try:
-            token, subject = _tokens(config, device['id'], 'files_write', include_subject=True)
             key = (device['owner'], subject, str(job_id), row['sha256'])
             where = 'owner=? AND subject=? AND job=? AND sha256=?'
+            table = 'xid_file_backups' if backup else 'xid_uploads'
+            destination = {'appPrivate': True} if backup else {}
             with connect() as db:
-                saved = db.execute('SELECT upload FROM xid_uploads WHERE ' + where, key).fetchone()
+                saved = db.execute(f'SELECT * FROM {table} WHERE {where}', key).fetchone()
             file = dict(size=row['size'], name=safe_name(row['title']) + path.suffix)
+            if backup and saved and saved['file']:
+                return {'id': saved['file'], **file, 'sha256': row['sha256']}
             if saved:
                 upload_id = saved['upload']
             else:
-                created = _call(config, 'upload_start', accessToken=token, **file)
+                created = _call(config, 'upload_start', accessToken=token, **file, **destination)
                 upload_id = created['id']
                 with connect() as db:
-                    db.execute('INSERT INTO xid_uploads VALUES(?,?,?,?,?)', (*key, upload_id))
+                    db.execute(f'INSERT INTO {table}(owner,subject,job,sha256,upload) VALUES(?,?,?,?,?)', (*key, upload_id))
             try:
-                return _call(config, 'upload', accessToken=token, path=str(path), **file,
-                             sha256=row['sha256'], uploadId=upload_id)
+                saved_file = _call(config, 'upload', accessToken=token, path=str(path), **file, **destination,
+                                   sha256=row['sha256'], uploadId=upload_id)
+                if backup:
+                    with connect() as db:
+                        db.execute(f'UPDATE xid_file_backups SET file=? WHERE {where}', (saved_file['id'], *key))
+                return saved_file
             except sdk.SDKError as error:
                 if error.status == 404:
                     with connect() as db:
-                        db.execute('DELETE FROM xid_uploads WHERE ' + where, key)
+                        db.execute(f'DELETE FROM {table} WHERE {where}', key)
                 raise
         except sdk.SDKError as error:
             raise _failure(error) from None
         finally:
             UPLOAD_SLOTS.release()
+
+    @router.post(PREFIX + '/files/{job_id}', status_code=201)
+    def upload(job_id: UUID, device=Depends(require_device), config=Depends(configured)):
+        row = own_job(str(job_id), device)
+        token, subject = _tokens(config, device['id'], 'files_write', include_subject=True)
+        return upload_file(row, device, config, token, subject)
+
+    @router.post(PREFIX + '/file-backup')
+    def backup_file(device=Depends(require_device), config=Depends(configured)):
+        token, subject = _tokens(config, device['id'], 'app_data', include_subject=True)
+        with connect() as db:
+            choice = db.execute('SELECT enabled FROM xid_file_backup_choices WHERE subject=?', (subject,)).fetchone()
+            if not choice or not choice['enabled']:
+                raise HTTPException(403, 'Enable file backup in Sync settings first.')
+            row = db.execute(
+                """SELECT j.* FROM jobs AS j LEFT JOIN xid_file_backups AS b
+                   ON b.owner=j.owner AND b.subject=? AND b.job=j.id AND b.sha256=j.sha256
+                   WHERE j.owner=? AND j.state='ready' AND j.sha256 IS NOT NULL AND b.file IS NULL
+                   ORDER BY j.updated ASC LIMIT 1""", (subject, device['owner']),
+            ).fetchone()
+        if not row:
+            return {'file': None}
+        return {'file': upload_file(row, device, config, token, subject, backup=True)}
 
     return router

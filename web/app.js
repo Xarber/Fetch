@@ -30,6 +30,8 @@ let lastHistorySync = 0;
 let pictureVersion = 0;
 let accountPhoto;
 let lastPresetSync = 0;
+let backingUpFile = false;
+let lastFileBackup = 0;
 let presetSyncCursor;
 let lastAccountRefresh = 0;
 const accountRecords = new Map();
@@ -183,6 +185,7 @@ async function refresh() { if (!token)
     renderJobs();
     void syncAccountHistory();
     void syncAccountPresets();
+    void backUpAccountFile();
     if (accountAvailable && Date.now() - lastAccountRefresh >= 60000)
         void refreshAccount().catch(() => { });
 }
@@ -644,6 +647,7 @@ function resetAccount() {
         URL.revokeObjectURL(accountPhoto);
     accountPhoto = undefined;
     lastPresetSync = 0;
+    lastFileBackup = 0;
     lastAccountRefresh = 0;
     presetSyncCursor = undefined;
     accountRecords.clear();
@@ -673,6 +677,7 @@ async function refreshAccount() {
         void restoreAccountPreset();
         void syncAccountPresets();
     }
+    void backUpAccountFile();
     renderJobs();
 }
 async function startAccountLink(files) {
@@ -768,6 +773,22 @@ async function restoreAccountPreset() {
         localStorage.setItem('fetch.default-preset', localPreset());
     }
     catch { /* Keep the local preference when account storage is unavailable. */ }
+}
+async function backUpAccountFile() {
+    if (!account.files || account.reconnect || backingUpFile || Date.now() - lastFileBackup < 60_000)
+        return;
+    backingUpFile = true;
+    lastFileBackup = Date.now();
+    try {
+        await api(`${accountPath}/file-backup`, 'POST');
+    }
+    catch (error) {
+        if (account.files && token)
+            toast(error.message);
+    }
+    finally {
+        backingUpFile = false;
+    }
 }
 async function syncAccountPresets() {
     if (!account.settings || account.reconnect || Date.now() - lastPresetSync < 60000)
@@ -870,6 +891,7 @@ function renderAccount() {
     }
     input('sync-settings').checked = !!account.settings;
     input('sync-history').checked = !!account.history;
+    input('sync-files').checked = !!account.files;
     $('settings-sync-actions').replaceChildren();
     if (account.settings) {
         $('settings-sync-actions').append(button('Use account settings', async () => {
@@ -893,14 +915,15 @@ function renderAccount() {
     }
     renderAccountHistory();
 }
-for (const id of ['sync-settings', 'sync-history'])
+for (const id of ['sync-settings', 'sync-history', 'sync-files'])
     input(id).addEventListener('change', async () => {
         const settings = input('sync-settings');
         const history = input('sync-history');
-        const controls = [settings, history];
+        const files = input('sync-files');
+        const controls = [settings, history, files];
         controls.forEach(control => { control.disabled = true; });
         try {
-            await api(`${accountPath}/choices`, 'PUT', { settings: settings.checked, history: history.checked });
+            await api(`${accountPath}/choices`, 'PUT', { settings: settings.checked, history: history.checked, files: files.checked });
             await refreshAccount();
         }
         catch (error) {

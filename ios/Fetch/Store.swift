@@ -180,6 +180,9 @@ import Observation
                     if !page.moreToSync { break }
                 }
             }
+            if account.files == true, self.api?.token == api.token {
+                let _: EmptyResponse = try await api.request(path + "/file-backup", method: "POST", timeout: 120)
+            }
         } catch {
             // Local data stays usable. The next foreground refresh can retry.
         }
