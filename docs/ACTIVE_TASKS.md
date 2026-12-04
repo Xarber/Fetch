@@ -22,6 +22,8 @@ On the later 2026-12-04 continuation, the five-hour window reached 8% remaining,
 
 FETCH-07 deployed `42e1073` on 2026-12-04. The pinned SDK overview opens the sync controls. Preferences, presets and revisioned download records sync after opt-in. The Chrome production smoke verified styling, single sign-in and the hosted passkey entry. Local checks passed 56 backend tests and six browser tests, including fresh sign-in mode, the overview, profile photo, sync dialog, sign-out, and offline shell. [Native artifact run](https://github.com/Xarber/Fetch/actions/runs/47405640569) covers the new native sources. Remaining: confirm the owner passkey callback and real account writes, run the app on iOS, and finish account coverage for device-local Ideas and library files.
 
+Completed-file account backup went live at `0f84724` with separate consent and checksum-verified receipts. 57 backend tests and six browser tests passed. [Updated native run](https://github.com/Xarber/Fetch/actions/runs/47406799960). The production callback, account storage writes and native runtime still require an owner-authorized live session. Device-only media already absent from the server and developer Ideas still need a separate backup and restore path.
+
 ## FETCH-05 next actions
 
 1. The existing credential was verified, corrected in Keychain, and activated in production without rotation. The managed single-sign-in cutover is live.
