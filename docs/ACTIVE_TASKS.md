@@ -20,7 +20,7 @@ On 2026-12-04 the five-hour window reached 7% remaining, with a reported reset a
 
 On the later 2026-12-04 continuation, the five-hour window reached 8% remaining, with reported reset at 18:28 CET. The user was asked to complete an owner passkey sign-in; a read-only production check found no unexpired account links at the start. Production remains c9c9b94 with both services healthy. No new deployment was started.
 
-FETCH-07 uses the pinned official SDK web overview and its management dialog for sync controls, and the Swift overview adapted for authenticated photos. Fresh managed iOS installs now have a server profile for the sign-in entry point. The batch includes automatic native preferences and settings merge, private preset sync, and revision-aware job records. Focused Chrome tests passed with the username assertion scoped to the visible card. Pending: full regression, native package and runtime checks, production rollout, verified owner sign-in and account Files, and remaining backup coverage for Ideas and the local library.
+FETCH-07 deployed `42e1073` on 2026-12-04. The pinned SDK overview opens the sync controls. Preferences, presets and revisioned download records sync after opt-in. The Chrome production smoke verified styling, single sign-in and the hosted passkey entry. Local checks passed 56 backend tests and six browser tests, including fresh sign-in mode, the overview, profile photo, sync dialog, sign-out, and offline shell. [Native artifact run](https://github.com/Xarber/Fetch/actions/runs/47405640569) covers the new native sources. Remaining: confirm the owner passkey callback and real account writes, run the app on iOS, and finish account coverage for device-local Ideas and library files.
 
 ## FETCH-05 next actions
 
