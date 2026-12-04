@@ -57,14 +57,18 @@
 <section id="view-server" class="view" hidden><div class="eyebrow">YOUR INFRASTRUCTURE</div><h1>Server & security</h1><div class="settings-grid"><article class="panel" data-developer-only><h2>Engine diagnostics</h2><pre id="diagnostics">Connect to retrieve engine versions.</pre><button id="refresh-diagnostics" class="button"><span data-icon="retry"></span>Refresh diagnostics</button></article><article class="panel" data-developer-only><h2>Resource policies</h2><form id="settings-form"><label>Concurrent jobs<input type="number" id="concurrency" min="1" max="4" value="2" required></label><label>Retention (hours)<input type="number" id="retention" min="1" max="8760" value="168" required></label><button class="button primary">Save policies</button></form><p class="muted">Administrator access required.</p></article><article class="panel"><h2>Pair a trusted device</h2><p>A challenge grants access to your personal library without administrator permissions.</p><button class="button" id="pair-button"><span data-icon="phone"></span>Create one-use challenge</button><output id="pair-result"></output></article><article class="panel"><h2>Paired devices</h2><div id="devices"></div><button id="refresh-devices" class="button"><span data-icon="server"></span>Refresh devices</button></article></div></section>
 <section id="view-settings" class="view" hidden>
 <h1>Settings</h1>
-<article class="panel" aria-labelledby="account-heading">
+<article class="panel" id="account-overview" aria-labelledby="account-heading">
 <h2 id="account-heading"><span data-icon="shield"></span> X-Center ID</h2>
+<div id="account-profile" class="account-profile" hidden>
+<img id="account-avatar" width="56" height="56" alt="" hidden>
+<div><strong id="account-name"></strong><p id="account-username"></p></div>
+</div>
 <p id="account-status" role="status">Sign in to Fetch to connect your account.</p>
 <div id="account-actions" class="toolbar"></div>
 <a class="button" href="https://id.xcenter.it/" target="_blank" rel="noopener noreferrer">Manage X-Center ID</a>
 </article>
 <article id="account-sync" class="panel" hidden>
-<h2>Sync</h2>
+<h2 id="sync-heading" tabindex="-1">Sync settings</h2>
 <label><input type="checkbox" id="sync-settings"> Sync settings</label>
 <label><input type="checkbox" id="sync-history"> Sync download history</label>
 <p>Sync copies selected information to your private Fetch storage. You can remove it through Linked apps.</p>

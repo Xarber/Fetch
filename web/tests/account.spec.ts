@@ -17,7 +17,7 @@ test('restored account session, settings and sign-out at phone width', async ({ 
    case 'auth/session': return route.fulfill({ json: { connected: true } });
    case 'downloads': return route.fulfill({ json: [] });
    case 'status': return route.fulfill({ json: { storage: { free: 5000 }, worker_online: true } });
-   case 'account/xcenter': return route.fulfill({ json: { linked: true, name: 'Test account', can_sync: true, settings: true, stays_signed_in: true } });
+   case 'account/xcenter': return route.fulfill({ json: { linked: true, name: 'Test account', username: 'test-account', can_sync: true, settings: true, stays_signed_in: true } });
    case 'account/xcenter/preferences': return route.fulfill({ json: { revision: 1, preferences: { default_preset: 'audio' } } });
    case 'auth/logout':
     authenticated = false;
@@ -27,6 +27,9 @@ test('restored account session, settings and sign-out at phone width', async ({ 
  });
  await page.goto('http://127.0.0.1:8787/#settings');
  await expect(page.getByText('Connected as Test account')).toBeVisible();
+ await expect(page.getByText('@test-account')).toBeVisible();
+ await page.getByRole('button', { name: 'Sync settings', exact: true }).click();
+ await expect(page.getByRole('heading', { name: 'Sync settings' })).toBeFocused();
  await page.getByRole('button', { name: 'Use account settings' }).click();
  await expect(page.getByLabel('Default format')).toHaveValue('audio');
  await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);

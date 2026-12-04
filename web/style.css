@@ -6,3 +6,9 @@
 @media(prefers-color-scheme:dark){:root{color:#e6e7f2;background:#13141c;--surface:#1b1c28;--line:#2b2c3d;--muted:#9395a9}.nav.active,.square-icon,.job-icon,.purple{background:#29294b}.topbar strong{color:#d8d9e7}.url-field,textarea,label input:not([type=checkbox]),label select{background:#141520;border-color:#38394d}.pill,.status{background:#282938;color:#aaaabc}.ownership-card{background:#202132;border-color:#303149}.green{background:#203a33}.orange{background:#3e3121}.empty strong{color:#afb1c3}}
 
 @media(max-width:700px){.job{display:grid;grid-template-columns:37px minmax(0,1fr) auto;align-items:start}.job-content{grid-column:2;min-width:0}.job>.status{grid-column:3}.job-actions{grid-column:2/-1;margin-left:0}.job h3{line-height:1.4;word-break:normal}}
+
+.account-profile { display: flex; align-items: center; gap: .85rem; margin-block: .75rem; }
+.account-profile[hidden], #account-avatar[hidden] { display: none; }
+.account-profile img { border-radius: 50%; object-fit: cover; background: var(--surface); }
+.account-profile p { margin: .15rem 0 0; overflow-wrap: anywhere; }
+#account-sync { scroll-margin-block: 1rem; }

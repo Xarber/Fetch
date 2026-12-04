@@ -46,6 +46,15 @@ async function run() {
   const client = sdk.createUserClient({ clientId: config.clientId, getAccessToken: () => input.accessToken });
   const signal = AbortSignal.timeout(8_000);
   switch (operation) {
+    case 'avatar': {
+      const response = await client.avatar({signal});
+      const bytes = Buffer.from(await response.arrayBuffer());
+      const type = response.headers.get('content-type')?.split(';')[0];
+      if (!['image/jpeg','image/webp','image/png'].includes(type) || bytes.length > 512 * 1024) {
+        throw new Error('Unsupported profile picture');
+      }
+      return {type, content:bytes.toString('base64')};
+    }
     case 'list': return client.records.list(input.collection, { cursor: input.cursor, signal });
     case 'get': return client.records.get(input.collection, input.id, { signal });
     case 'put': return client.records.put(input.collection, input.id, { data: input.data, public: false }, { revision: input.revision, signal });

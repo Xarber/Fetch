@@ -190,7 +190,7 @@ struct ServerSetupView: View {
                     )
                     try Task.checkCancellation()
                     if result.state == "denied" {
-                        throw APIError.message("This X-Center ID does not own the Fetch library.")
+                        throw APIError.message("This private Fetch server is linked to a different X-Center ID. Sign in with the account registered for Fetch.")
                     }
                     if result.state == "failed" { break }
                     if result.state == "ready", let token = result.token {
@@ -393,6 +393,10 @@ struct DeveloperAccess<Content: View>: View {
 struct XCenterAccount: Decodable {
     let linked: Bool
     var name: String?
+    var username: String?
+    var givenName: String?
+    var familyName: String?
+    var hasPicture: Bool?
     var settings: Bool?
     var history: Bool?
     var canSync: Bool?
@@ -401,6 +405,7 @@ struct XCenterAccount: Decodable {
     var staysSignedIn: Bool?
 }
 
+private struct XCenterAvatar: Decodable { let content: String }
 private struct XCenterAvailability: Decodable { let available: Bool }
 private struct XCenterLink: Decodable { let id: String; let url: URL }
 private struct XCenterLinkStatus: Decodable { let state: String; let name: String? }
@@ -441,6 +446,8 @@ private struct XCenterAccountSection: View {
     @AppStorage("defaultPreset") private var defaultPreset = "compatible"
     @State private var available = false
     @State private var managedLogin = false
+    @State private var showingSync = false
+    @State private var avatar: UIImage?
     @State private var account = XCenterAccount(linked: false)
     @State private var browser: ASWebAuthenticationSession?
     @State private var browserAnchor: XCenterBrowserAnchor?
@@ -459,7 +466,26 @@ private struct XCenterAccountSection: View {
         if available {
             Section("X-Center ID") {
                 if account.linked {
-                    Label(account.name ?? "Connected", systemImage: "person.crop.circle")
+                    Button {
+                        showingSync.toggle()
+                    } label: {
+                        HStack(spacing: 12) {
+                            if let avatar {
+                                Image(uiImage: avatar).resizable().scaledToFill()
+                                    .frame(width: 48, height: 48).clipShape(Circle()).accessibilityHidden(true)
+                            } else {
+                                Image(systemName: "person.crop.circle").font(.system(size: 42)).accessibilityHidden(true)
+                            }
+                            VStack(alignment: .leading) {
+                                Text(account.name ?? "X-Center ID").font(.headline)
+                                if let username = account.username {
+                                    Text("@" + username).font(.subheadline).foregroundStyle(.secondary)
+                                }
+                            }
+                            Spacer()
+                            Image(systemName: showingSync ? "chevron.down" : "chevron.forward").accessibilityHidden(true)
+                        }
+                    }.accessibilityHint("Opens Fetch sync settings")
                     if account.staysSignedIn != true {
                         Text("This session only").font(.caption).foregroundStyle(.secondary)
                     }
@@ -495,7 +521,7 @@ private struct XCenterAccountSection: View {
                     }.disabled(working || linking != nil)
                 }
             }
-            if account.canSync == true, account.reconnect != true {
+            if showingSync, account.canSync == true, account.reconnect != true {
                 Section("Account sync") {
                     Toggle("Sync settings", isOn: Binding(
                         get: { account.settings == true },
@@ -540,6 +566,8 @@ private struct XCenterAccountSection: View {
                     managedLogin = mode.xcenterOnly
                 }
                 try? await reloadAccount()
+                if account.settings == true { try? await loadPreferences() }
+                if account.history == true { try? await syncHistory() }
             }
             .onDisappear { stopLinking() }
             .confirmationDialog(
@@ -553,6 +581,12 @@ private struct XCenterAccountSection: View {
 
     private func reloadAccount() async throws {
         account = try await api.request(accountPath)
+        avatar = nil
+        if account.hasPicture == true,
+           let photo: XCenterAvatar = try? await api.request(accountPath + "/photo"),
+           let bytes = Data(base64Encoded: photo.content) {
+            avatar = UIImage(data: bytes)
+        }
     }
 
     private func perform(_ operation: @escaping @MainActor () async throws -> Void) {

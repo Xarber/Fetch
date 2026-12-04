@@ -148,6 +148,20 @@ def _token_values(tokens, previous_scopes=()):
     }
 
 
+def _profile(identity):
+    profile = {'sub': identity['sub']}
+    for source, target in (
+        ('name', 'name'), ('given_name', 'given_name'), ('family_name', 'family_name'),
+        ('preferred_username', 'username'),
+    ):
+        value = identity.get(source)
+        if isinstance(value, str) and value.strip():
+            profile[target] = value.strip()[:150]
+    profile.setdefault('name', 'X-Center ID')
+    profile['has_picture'] = bool(identity.get('picture'))
+    return profile
+
+
 def routes(require_device, own_job):
     router = APIRouter()
 
@@ -210,9 +224,12 @@ def routes(require_device, own_job):
             bearer = secrets.token_urlsafe(40)
             db.execute("UPDATE devices SET name='X-Center ID',token=?,admin=1,expires=? WHERE id=?",
                        (digest(bearer), expires, row['device']))
-            identity = json.dumps({'sub': record['sub'], 'name': record['name']})
-            db.execute('INSERT INTO xid_links(device,identity,tokens,idle) VALUES(?,?,?,?)',
-                       (row['device'], identity, sdk.seal(config, row['device'], tokens), expires))
+            identity = json.dumps({k: v for k, v in record.items() if k != 'tokens'})
+            choice = db.execute('SELECT settings,history FROM xid_sync_choices WHERE subject=?',
+                                (digest(record['sub']),)).fetchone()
+            settings, history = tuple(choice) if choice and 'app_data' in tokens['scopes'] else (0, 0)
+            db.execute('INSERT INTO xid_links(device,identity,tokens,idle,settings,history) VALUES(?,?,?,?,?,?)',
+                       (row['device'], identity, sdk.seal(config, row['device'], tokens), expires, settings, history))
             db.execute('DELETE FROM xid_attempts WHERE id=?', (row['id'],))
         if request.headers.get(WEB_HEADER) == '1':
             response.set_cookie(SESSION_COOKIE, bearer, max_age=LINK_IDLE if persistent else None,
@@ -230,11 +247,23 @@ def routes(require_device, own_job):
         identity = json.loads(link['identity'])
         return {
             'linked': True, 'name': identity['name'], 'settings': bool(link['settings']),
+            'username': identity.get('username'), 'given_name': identity.get('given_name'),
+            'family_name': identity.get('family_name'), 'has_picture': bool(identity.get('has_picture')),
             'history': bool(link['history']), 'can_sync': 'app_data' in tokens['scopes'],
             'stays_signed_in': bool(tokens.get('refresh')),
             'can_save_files': 'files_write' in tokens['scopes'],
             'reconnect': not tokens.get('refresh') and tokens['expires'] <= time.time(),
         }
+
+    @router.get(PREFIX + '/photo')
+    def photo(device=Depends(require_device), config=Depends(configured)):
+        access = _tokens(config, device['id'], 'openid')
+        try:
+            return _call(config, 'avatar', accessToken=access)
+        except sdk.SDKError as error:
+            if error.status == 404:
+                raise HTTPException(404, 'No profile picture is available.') from None
+            raise _failure(error) from None
 
     @router.post(PREFIX + '/link', status_code=201)
     def link(body: LinkRequest, device=Depends(require_device), config=Depends(configured)):
@@ -306,8 +335,7 @@ def routes(require_device, own_job):
             subject = identity['sub']
             if not isinstance(subject, str) or not subject:
                 raise sdk.SDKError()
-            name = identity.get('name') or identity.get('preferred_username') or 'X-Center ID'
-            record = {'name': str(name)[:150], 'sub': subject,
+            record = {**_profile(identity),
                       'tokens': _token_values(result['tokens'], transaction['scopes'])}
         except (sdk.SDKError, HTTPException):
             with connect() as db:
@@ -356,7 +384,7 @@ def routes(require_device, own_job):
                 raise HTTPException(403, 'Use the X-Center ID account that owns this Fetch library.')
             previous = db.execute('SELECT * FROM xid_links WHERE device=?', (device['id'],)).fetchone()
             same = previous and json.loads(previous['identity'])['sub'] == result['sub']
-            identity = json.dumps({'sub': result['sub'], 'name': result['name']})
+            identity = json.dumps({k: v for k, v in result.items() if k != 'tokens'})
             db.execute(
                 'INSERT OR REPLACE INTO xid_links(device,identity,tokens,idle,settings,history) VALUES(?,?,?,?,?,?)',
                 (device['id'], identity, sdk.seal(config, device['id'], result['tokens']),
@@ -386,13 +414,15 @@ def routes(require_device, own_job):
     def choices(body: Choices, device=Depends(require_device), config=Depends(configured)):
         with connect() as db:
             db.execute('BEGIN IMMEDIATE')
-            link = db.execute('SELECT tokens FROM xid_links WHERE device=? AND idle>?', (device['id'], time.time())).fetchone()
+            link = db.execute('SELECT tokens,identity FROM xid_links WHERE device=? AND idle>?', (device['id'], time.time())).fetchone()
             if not link:
                 raise HTTPException(409, 'Connect X-Center ID first.')
             tokens = sdk.unseal(config, device['id'], link['tokens'])
             if (body.settings or body.history) and 'app_data' not in tokens['scopes']:
                 raise HTTPException(403, 'Grant private app storage through X-Center ID.')
             db.execute('UPDATE xid_links SET settings=?,history=? WHERE device=?', (body.settings, body.history, device['id']))
+            subject = digest(json.loads(link['identity'])['sub'])
+            db.execute('INSERT OR REPLACE INTO xid_sync_choices VALUES(?,?,?)', (subject, body.settings, body.history))
 
     @router.get(PREFIX + '/preferences')
     def get_preferences(device=Depends(require_device), config=Depends(configured)):
@@ -420,15 +450,15 @@ def routes(require_device, own_job):
         token, subject = _tokens(config, device['id'], 'app_data', 'history', include_subject=True)
         with connect() as db:
             rows = db.execute(
-                """SELECT id,title,created,size FROM jobs AS j
-                   WHERE owner=? AND state IN ('ready','expired') AND sha256 IS NOT NULL
+                """SELECT id,title,created,size,state FROM jobs AS j
+                   WHERE owner=? AND state IN ('ready','expired','failed','cancelled')
                    AND NOT EXISTS (SELECT 1 FROM xid_history_receipts AS r
                                    WHERE r.owner=j.owner AND r.subject=? AND r.job=j.id)
                    ORDER BY created DESC LIMIT 26""", (device['owner'], subject),
             ).fetchall() if not body.cursor else []
         records = [{
             'id': row['id'],
-            'data': {'title': row['title'][:200], 'created': row['created'], 'size': row['size']},
+            'data': {'title': row['title'][:200], 'created': row['created'], 'size': row['size'], 'state': row['state']},
         } for row in rows[:25]]
         try:
             page = _call(config, 'history', accessToken=token, records=records, cursor=body.cursor)

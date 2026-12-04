@@ -34,6 +34,7 @@ def init():
         CREATE TABLE IF NOT EXISTS presets(id TEXT PRIMARY KEY,owner TEXT NOT NULL,name TEXT NOT NULL,selection TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS xid_links(device TEXT PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE, identity TEXT NOT NULL, tokens TEXT NOT NULL, idle REAL NOT NULL, settings INTEGER NOT NULL DEFAULT 0, history INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS xid_sync_choices(subject TEXT PRIMARY KEY, settings INTEGER NOT NULL, history INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS xid_attempts(id TEXT PRIMARY KEY, device TEXT UNIQUE NOT NULL REFERENCES devices(id) ON DELETE CASCADE, phase TEXT NOT NULL, expires REAL NOT NULL, binding TEXT, state TEXT UNIQUE, transaction_data TEXT, result TEXT);
         CREATE TABLE IF NOT EXISTS xid_signins(attempt TEXT PRIMARY KEY REFERENCES xid_attempts(id) ON DELETE CASCADE, pickup TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS xid_history_receipts(owner TEXT NOT NULL, subject TEXT NOT NULL, job TEXT NOT NULL, PRIMARY KEY(owner,subject,job));

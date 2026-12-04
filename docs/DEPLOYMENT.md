@@ -77,3 +77,7 @@ Confirmed live HTTPS, password authentication, deployed browser asset checksum, 
 Production API `0ac0fd93a812f032292459376f1941c9a00eec0d` runs the full account-enabled Compose override. The worker remains at `87f3a7b` and uses the same shared data unchanged. The issuer accepted the active Fetch credential, which was recovered to protected storage and validated without rotation. The API configuration pins the verified app registration owner's client-specific subject to the existing Fetch library. It offers one sign-in with X-Center ID and returns 410 from the old password endpoint. The existing callback uses the hosted consent option for **Stay signed in**.
 
 The verified pre-cutover SQLite snapshot is `pre-xid-q2e8rvfb.sqlite3`. Roll back only the API to `87f3a7b` with the storage-only override to restore the previous sign-in if necessary. Production checks covered HTTPS, the password endpoint rejection, the actual hosted sign-in redirect and the requested `offline_access` scope. The owner's passkey callback, delegated data and file upload still need live confirmation.
+
+### Owner and profile correction — 2026-12-04
+
+The issuer returned the registration owner's account identifier to confidential Fetch UserInfo. Fetch had pinned a locally derived pairwise subject instead, so a valid owner session was rejected. The protected configuration now uses the identifier that was observed through live validated UserInfo. The credential, callback and existing library were preserved. Future owner fixes must compare actual issuer claims for this registration.
