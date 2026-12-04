@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+import type {AccountOverview} from '../xcenter/account-overview.js';
 import {icon,decorateIcons,actionIcon,actionLabel} from './icons.js';
 import {installMotion,enter} from './motion.js';
 installMotion();decorateIcons();
@@ -16,7 +17,7 @@ if (managed) {
  actionLabel($('login-submit'), 'Sign in', 'shield');
  actionLabel($('session-button'), 'Sign in', 'shield');
 }
-type Account = {linked:boolean; name?:string; username?:string; given_name?:string; family_name?:string; has_picture?:boolean; settings?:boolean; history?:boolean; can_sync?:boolean; can_save_files?:boolean; stays_signed_in?:boolean; reconnect?:boolean};
+type Account = {linked:boolean; client_id?:string; name?:string; username?:string; given_name?:string; family_name?:string; has_picture?:boolean; settings?:boolean; history?:boolean; can_sync?:boolean; can_save_files?:boolean; stays_signed_in?:boolean; reconnect?:boolean};
 type Preferences = {automatic_updates:boolean; wifi_only:boolean; default_preset:'compatible'|'best'|'audio'};
 type PreferenceRecord = {revision:number; preferences:Preferences|null};
 type HistoryRecord = {id:string;title:string;created:number;size:number|null;state?:string};
@@ -36,6 +37,10 @@ let historyCursor: string | undefined;
 let syncInFlight = false;
 let lastHistorySync = 0;
 let pictureVersion = 0;
+let accountPhoto: string | undefined;
+let lastPresetSync = 0;
+let presetSyncCursor: string | undefined;
+let lastAccountRefresh = 0;
 const accountRecords = new Map<string, HistoryRecord>();
 let token=''; let jobs:Job[]=[]; let inspected:Inspection|null=null; let requestKey=crypto.randomUUID();
 let view='overview'; let developer=false; let taps=0; let lastTap=0; let lastInteraction=Date.now(); let editing:string|null=null;
@@ -56,7 +61,7 @@ function connected(online:boolean){$('connection-dot').classList.toggle('online'
 function navigate(target:string){
  if(target==='ideas'&&!developer)return;
  if(view!==target&&target!=='ideas'){developer=false;taps=0;$('ideas-nav').hidden=true;}
- view=target; document.querySelectorAll<HTMLElement>('.view').forEach(e=>{e.hidden=e.id!==`view-${target}`;});
+ view=target; $('session-button').hidden=target==='settings'&&accountAvailable; document.querySelectorAll<HTMLElement>('.view').forEach(e=>{e.hidden=e.id!==`view-${target}`;});
  document.querySelectorAll<HTMLElement>('[data-view]').forEach(e=>e.classList.toggle('active',e.dataset.view===target));
  $('breadcrumb').textContent=titles[target]??target;enter($('view-'+target));
  if(target==='ideas')renderIdeas();
@@ -100,7 +105,7 @@ function renderJobs(){
   if(focused?.job&&focused.label)container.querySelector<HTMLButtonElement>(`[data-job-id="${CSS.escape(focused.job)}"] button[data-label="${CSS.escape(focused.label)}"]`)?.focus({preventScroll:true});
  }
 }
-async function refresh(){if(!token)return;try{jobs=await api<Job[]>('downloads');const status=await api<{storage:{free:number};worker_online:boolean}>('status');$('stat-storage').textContent=bytes(status.storage.free);connected(true);if(!status.worker_online)$('connection-label').textContent='Worker offline';renderJobs();void syncAccountHistory();}catch{connected(false);}}
+async function refresh(){if(!token)return;try{jobs=await api<Job[]>('downloads');const status=await api<{storage:{free:number};worker_online:boolean}>('status');$('stat-storage').textContent=bytes(status.storage.free);connected(true);if(!status.worker_online)$('connection-label').textContent='Worker offline';renderJobs();void syncAccountHistory();void syncAccountPresets();if(accountAvailable&&Date.now()-lastAccountRefresh>=60000)void refreshAccount().catch(()=>{});}catch{connected(false);}}
 function downloadJSON(value:unknown,name:string){const a=node('a');const url=URL.createObjectURL(new Blob([JSON.stringify(value,null,2)],{type:'application/json'}));a.href=url;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(url),2000);}
 async function saveFile(job:Job){
  const ticket=await api<{id:string;token:string;path:string;size:number;sha256:string;filename:string}>(`downloads/${job.id}/transfer`,'POST');
@@ -289,14 +294,16 @@ function resetAccount() {
  account = {linked:false};
  lastHistorySync = 0;
  pictureVersion++;
- const avatar=$<HTMLImageElement>('account-avatar');
- avatar.hidden=true; avatar.removeAttribute('src');
+ if (accountPhoto) URL.revokeObjectURL(accountPhoto);
+ accountPhoto=undefined;
+ lastPresetSync=0; lastAccountRefresh=0; presetSyncCursor=undefined;
  accountRecords.clear();
  historyCursor = undefined;
  renderAccount();
 }
 async function refreshAccount() {
  const session = token;
+ lastAccountRefresh=Date.now();
  const value = await api<Account>(accountPath);
  if (token !== session) return;
  if (!value.history) { accountRecords.clear(); historyCursor = undefined; }
@@ -306,7 +313,7 @@ async function refreshAccount() {
  if (!attempt) renderAccount();
  if (changedProfile) void showAccountPicture();
  if (value.history && !hadHistory) void syncAccountHistory();
- if (account.settings && !account.reconnect) void restoreAccountPreset();
+ if (account.settings && !account.reconnect) { void restoreAccountPreset(); void syncAccountPresets(); }
  renderJobs();
 }
 async function startAccountLink(files: boolean) {
@@ -384,10 +391,24 @@ async function restoreAccountPreset() {
  const session = token;
  try {
   const snapshot = await api<PreferenceRecord>(`${accountPath}/preferences`);
-  if (token !== session || !account.settings || !snapshot.preferences) return;
+  if (token !== session || !account.settings) return;
+  if (!snapshot.preferences) { await saveAccountPreset(); return; }
   presetPreference.value = snapshot.preferences.default_preset;
   localStorage.setItem('fetch.default-preset', localPreset());
  } catch { /* Keep the local preference when account storage is unavailable. */ }
+}
+async function syncAccountPresets() {
+ if (!account.settings || account.reconnect || Date.now()-lastPresetSync<60000) return;
+ lastPresetSync=Date.now();
+ const session=token;
+ try {
+  for(let batch=0;batch<4&&account.settings&&token===session;batch++){
+   const page=await api<{cursor?:string;more_to_sync:boolean}>(`${accountPath}/presets`,'POST',{cursor:presetSyncCursor});
+   if(token!==session)break;
+   presetSyncCursor=page.more_to_sync?undefined:page.cursor;
+   if(!presetSyncCursor&&!page.more_to_sync)break;
+  }
+ } catch { /* Retain current presets and retry on the next refresh. */ }
 }
 async function syncAccountHistory() {
  if (!account.history || account.reconnect || syncInFlight || Date.now() - lastHistorySync < 60000) return;
@@ -404,33 +425,42 @@ async function syncAccountHistory() {
 }
 async function showAccountPicture() {
  const version = ++pictureVersion;
- const avatar = $<HTMLImageElement>('account-avatar');
- avatar.hidden = true;
- avatar.removeAttribute('src');
+ if (accountPhoto) URL.revokeObjectURL(accountPhoto);
+ accountPhoto = undefined;
  if (!account.linked || !account.has_picture) return;
  try {
   const photo = await api<{type:string;content:string}>(`${accountPath}/photo`);
   if (version !== pictureVersion || !['image/png','image/jpeg','image/webp'].includes(photo.type)) return;
-  avatar.src = `data:${photo.type};base64,${photo.content}`;
-  avatar.hidden = false;
+  const data = Uint8Array.from(atob(photo.content), char => char.charCodeAt(0));
+  accountPhoto=URL.createObjectURL(new Blob([data],{type:photo.type}));
+  renderAccount();
  } catch { /* The account name and username remain visible. */ }
 }
 function renderAccount() {
- $('account-profile').hidden = !account.linked;
- $('account-name').textContent = [account.given_name, account.family_name].filter(Boolean).join(' ') || account.name || 'X-Center ID';
- $('account-username').textContent = account.username ? '@' + account.username : '';
- if (!account.linked) $('account-sync').hidden = true;
- $('account-status').textContent = account.linked
-  ? account.reconnect ? 'Reconnect your account to continue syncing.' : `Connected as ${account.name}${account.stays_signed_in ? '' : ' · This session only'}`
-  : token ? 'Connect your account to sync settings and downloads.' : 'Sign in to Fetch to connect your account.';
+ const overview = $<AccountOverview>('account-overview');
+ if (account.client_id && overview.getAttribute('client-id') !== account.client_id) overview.setAttribute('client-id',account.client_id);
+ overview.signIn=async()=>{
+  if (xcenterOnly) await startManagedSignIn();
+  else if (token) await startAccountLink(false);
+  else $<HTMLDialogElement>('login-dialog').showModal();
+ };
+ overview.signOut=async()=>{
+  await api('auth/logout','POST');
+  token='';jobs=[];resetAccount();connected(false);renderJobs();
+ };
+ overview.profile=account.linked ? {
+  name:[account.given_name,account.family_name].filter(Boolean).join(' ') || account.name || 'X-Center ID',
+  username:account.username || '',
+  picture:accountPhoto,
+ } : null;
+ $('account-sync').hidden = !account.can_sync || !!account.reconnect;
+ $('account-status').textContent = account.reconnect
+  ? 'Reconnect your account to continue syncing.'
+  : account.linked && !account.stays_signed_in ? 'This session only' : '';
  const actions = $('account-actions');
  actions.replaceChildren();
  if (token) {
-  if (account.linked) actions.append(button('Sync settings', () => {
-   $('account-sync').hidden = false;
-   $('sync-heading').focus();
-  }));
-  if (!account.linked || account.reconnect || !account.can_sync) actions.append(button(
+  if (account.linked && (account.reconnect || !account.can_sync)) actions.append(button(
    account.linked ? 'Reconnect X-Center ID' : 'Connect X-Center ID', () => startAccountLink(!!account.can_save_files), 'button primary',
   ));
   if (account.linked && !account.can_save_files && !account.reconnect) actions.append(button('Enable saving to Files', () => startAccountLink(true)));
@@ -531,6 +561,8 @@ void fetch(`/api/v1/${accountPath}/available`, {cache:'no-store'})
  .then(async response => { if (response.ok) accountAvailable = (await response.json()).available === true; })
  .then(async () => {
   $('account-nav').hidden = !accountAvailable;
+  $('session-button').hidden = view==='settings'&&accountAvailable;
+  renderAccount();
   if (!accountAvailable) return;
   if (!token) {
    const response = await fetch('/api/v1/auth/session', {headers:sessionHeaders(),cache:'no-store'});

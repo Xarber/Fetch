@@ -73,7 +73,7 @@ async def guard(request: Request, call_next):
     response.headers['X-Frame-Options']='DENY'
     if request.url.path.startswith('/api/'): response.headers['Cache-Control']='no-store'
     else:
-        response.headers['Content-Security-Policy']="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' https: http://localhost:* http://127.0.0.1:*; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+        response.headers['Content-Security-Policy']="default-src 'self'; script-src 'self'; style-src 'self' 'sha256-QOZkp8ziQ3ykjE+MviMpKc/NRat95UzGo7hpkvmfuCQ='; img-src 'self' data: blob:; connect-src 'self' https: http://localhost:* http://127.0.0.1:*; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
     return response
 
 def device(request: Request, authorization: Annotated[str|None,Header()] = None):

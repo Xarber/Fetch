@@ -8,6 +8,7 @@ import UserNotifications
 struct SettingsView: View {
     @Environment(AppStore.self) private var store
     @AppStorage("wifiOnly") private var wifiOnly = false
+    @State private var showingManagedSignIn = false
     var body: some View {
         @Bindable var store=store
         Form {
@@ -15,9 +16,11 @@ struct SettingsView: View {
                 XCenterAccountSection(api: api).id(api.profile.id)
             }
             if AppStore.managedServer != nil {
-                Section("Fetch") {
-                    if !store.connected {
-                        NavigationLink { ServerSetupView() } label: { Label("Sign in", systemImage: "person.crop.circle") }
+                if !store.connected {
+                    Section {
+                        AccountOverview(profile: nil, clientID: "", signIn: {
+                            showingManagedSignIn = true
+                        }, signOut: {}) { EmptyView() }
                     }
                 }
             } else {
@@ -39,7 +42,7 @@ struct SettingsView: View {
             }
             Section("Privacy & security") {
                 DisclosureGroup("What leaves your device?") { Text("Submitted URLs go to your configured server. The source website sees requests from that server. No advertising, tracking or analytics are included. Credentials are kept in Keychain. Server copies expire according to server retention settings; exporting a file does not delete them.") }
-                if let api=store.api {
+                if AppStore.managedServer == nil, let api=store.api {
                     Button("Revoke this session",role:.destructive) {
                         Task {
                             do {
@@ -70,6 +73,7 @@ struct SettingsView: View {
                 }
             }
         }.navigationTitle("Settings")
+            .navigationDestination(isPresented: $showingManagedSignIn) { ServerSetupView() }
     }
 }
 struct ServerSetupView: View {
@@ -391,6 +395,7 @@ struct DeveloperAccess<Content: View>: View {
 }
 
 struct XCenterAccount: Decodable {
+    var clientId: String?
     let linked: Bool
     var name: String?
     var username: String?
@@ -409,21 +414,21 @@ private struct XCenterAvatar: Decodable { let content: String }
 private struct XCenterAvailability: Decodable { let available: Bool }
 private struct XCenterLink: Decodable { let id: String; let url: URL }
 private struct XCenterLinkStatus: Decodable { let state: String; let name: String? }
-private struct XCenterPreferences: Codable {
+struct XCenterPreferences: Codable, Equatable {
     let automaticUpdates: Bool
     let wifiOnly: Bool
     let defaultPreset: String
 }
-private struct XCenterPreferenceRecord: Decodable {
+struct XCenterPreferenceRecord: Codable {
     let revision: Int
     let preferences: XCenterPreferences?
 }
-private struct XCenterHistoryRecord: Decodable, Identifiable {
+struct XCenterHistoryRecord: Decodable, Identifiable {
     let id: String
     let title: String
     let created: TimeInterval
 }
-private struct XCenterHistoryPage: Decodable {
+struct XCenterHistoryPage: Decodable {
     let records: [XCenterHistoryRecord]
     let cursor: String?
     let moreToSync: Bool
@@ -440,13 +445,13 @@ private final class XCenterBrowserAnchor: NSObject, ASWebAuthenticationPresentat
 
 @MainActor
 private struct XCenterAccountSection: View {
+    @Environment(AppStore.self) private var store
     let api: FetchAPI
     @AppStorage("automaticUpdates") private var automaticUpdates = true
     @AppStorage("wifiOnly") private var wifiOnly = false
     @AppStorage("defaultPreset") private var defaultPreset = "compatible"
     @State private var available = false
     @State private var managedLogin = false
-    @State private var showingSync = false
     @State private var avatar: UIImage?
     @State private var account = XCenterAccount(linked: false)
     @State private var browser: ASWebAuthenticationSession?
@@ -464,33 +469,24 @@ private struct XCenterAccountSection: View {
 
     var body: some View {
         if available {
-            Section("X-Center ID") {
-                if account.linked {
-                    Button {
-                        showingSync.toggle()
-                    } label: {
-                        HStack(spacing: 12) {
-                            if let avatar {
-                                Image(uiImage: avatar).resizable().scaledToFill()
-                                    .frame(width: 48, height: 48).clipShape(Circle()).accessibilityHidden(true)
-                            } else {
-                                Image(systemName: "person.crop.circle").font(.system(size: 42)).accessibilityHidden(true)
-                            }
-                            VStack(alignment: .leading) {
-                                Text(account.name ?? "X-Center ID").font(.headline)
-                                if let username = account.username {
-                                    Text("@" + username).font(.subheadline).foregroundStyle(.secondary)
-                                }
-                            }
-                            Spacer()
-                            Image(systemName: showingSync ? "chevron.down" : "chevron.forward").accessibilityHidden(true)
-                        }
-                    }.accessibilityHint("Opens Fetch sync settings")
-                    if account.staysSignedIn != true {
-                        Text("This session only").font(.caption).foregroundStyle(.secondary)
+            Section {
+                AccountOverview(
+                    profile: account.linked ? OverviewProfile(
+                        name: account.name ?? "X-Center ID", username: account.username ?? ""
+                    ) : nil,
+                    clientID: account.clientId ?? "",
+                    profileImage: avatar.map { Image(uiImage: $0) },
+                    signIn: { begin(files: account.canSaveFiles == true) },
+                    signOut: {
+                        let _: EmptyResponse = try await api.request("auth/logout", method: "POST")
+                        Keychain.remove(api.profile.id)
+                        store.connected = false
                     }
+                ) {
+                if account.linked, account.staysSignedIn != true {
+                    Text("This session only").font(.caption).foregroundStyle(.secondary)
                 }
-                if !account.linked || account.reconnect == true || account.canSync != true {
+                if account.linked && (account.reconnect == true || account.canSync != true) {
                     Button {
                         begin(files: account.canSaveFiles == true)
                     } label: {
@@ -507,9 +503,6 @@ private struct XCenterAccountSection: View {
                     Button("Cancel connection") { stopLinking() }
                 }
                 if let message { Text(message).foregroundStyle(.secondary) }
-                Link(destination: URL(string: "https://id.xcenter.it/")!) {
-                    Label("Manage X-Center ID", systemImage: "arrow.up.right")
-                }
                 if account.linked && !managedLogin {
                     Button("Disconnect from Fetch", role: .destructive) {
                         perform {
@@ -520,9 +513,9 @@ private struct XCenterAccountSection: View {
                         }
                     }.disabled(working || linking != nil)
                 }
-            }
-            if showingSync, account.canSync == true, account.reconnect != true {
-                Section("Account sync") {
+            if account.canSync == true, account.reconnect != true {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("Sync settings").font(.headline)
                     Toggle("Sync settings", isOn: Binding(
                         get: { account.settings == true },
                         set: { setChoices(settings: $0, history: account.history == true) }
@@ -554,6 +547,8 @@ private struct XCenterAccountSection: View {
                         }
                     }
                 }.disabled(working)
+            }
+                }
             }
         }
         Color.clear.frame(height: 0).listRowInsets(EdgeInsets()).accessibilityHidden(true)

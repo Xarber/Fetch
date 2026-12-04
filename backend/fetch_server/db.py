@@ -38,6 +38,7 @@ def init():
         CREATE TABLE IF NOT EXISTS xid_attempts(id TEXT PRIMARY KEY, device TEXT UNIQUE NOT NULL REFERENCES devices(id) ON DELETE CASCADE, phase TEXT NOT NULL, expires REAL NOT NULL, binding TEXT, state TEXT UNIQUE, transaction_data TEXT, result TEXT);
         CREATE TABLE IF NOT EXISTS xid_signins(attempt TEXT PRIMARY KEY REFERENCES xid_attempts(id) ON DELETE CASCADE, pickup TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS xid_history_receipts(owner TEXT NOT NULL, subject TEXT NOT NULL, job TEXT NOT NULL, PRIMARY KEY(owner,subject,job));
+        CREATE TABLE IF NOT EXISTS xid_record_receipts(owner TEXT NOT NULL, subject TEXT NOT NULL, collection TEXT NOT NULL, record TEXT NOT NULL, signature TEXT NOT NULL, PRIMARY KEY(owner,subject,collection,record));
         CREATE TABLE IF NOT EXISTS xid_uploads(owner TEXT NOT NULL, subject TEXT NOT NULL, job TEXT NOT NULL, sha256 TEXT NOT NULL, upload TEXT NOT NULL, PRIMARY KEY(owner,subject,job,sha256));
         INSERT OR IGNORE INTO schema_version VALUES(2);
         CREATE INDEX IF NOT EXISTS queue ON jobs(state,priority,created);

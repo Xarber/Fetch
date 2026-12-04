@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: AGPL-3.0-only
 import { icon, decorateIcons, actionIcon, actionLabel } from './icons.js';
 import { installMotion, enter } from './motion.js';
 installMotion();
@@ -29,6 +28,10 @@ let historyCursor;
 let syncInFlight = false;
 let lastHistorySync = 0;
 let pictureVersion = 0;
+let accountPhoto;
+let lastPresetSync = 0;
+let presetSyncCursor;
+let lastAccountRefresh = 0;
 const accountRecords = new Map();
 let token = '';
 let jobs = [];
@@ -79,6 +82,7 @@ function navigate(target) {
         $('ideas-nav').hidden = true;
     }
     view = target;
+    $('session-button').hidden = target === 'settings' && accountAvailable;
     document.querySelectorAll('.view').forEach(e => { e.hidden = e.id !== `view-${target}`; });
     document.querySelectorAll('[data-view]').forEach(e => e.classList.toggle('active', e.dataset.view === target));
     $('breadcrumb').textContent = titles[target] ?? target;
@@ -178,6 +182,9 @@ async function refresh() { if (!token)
         $('connection-label').textContent = 'Worker offline';
     renderJobs();
     void syncAccountHistory();
+    void syncAccountPresets();
+    if (accountAvailable && Date.now() - lastAccountRefresh >= 60000)
+        void refreshAccount().catch(() => { });
 }
 catch {
     connected(false);
@@ -633,15 +640,19 @@ function resetAccount() {
     account = { linked: false };
     lastHistorySync = 0;
     pictureVersion++;
-    const avatar = $('account-avatar');
-    avatar.hidden = true;
-    avatar.removeAttribute('src');
+    if (accountPhoto)
+        URL.revokeObjectURL(accountPhoto);
+    accountPhoto = undefined;
+    lastPresetSync = 0;
+    lastAccountRefresh = 0;
+    presetSyncCursor = undefined;
     accountRecords.clear();
     historyCursor = undefined;
     renderAccount();
 }
 async function refreshAccount() {
     const session = token;
+    lastAccountRefresh = Date.now();
     const value = await api(accountPath);
     if (token !== session)
         return;
@@ -658,8 +669,10 @@ async function refreshAccount() {
         void showAccountPicture();
     if (value.history && !hadHistory)
         void syncAccountHistory();
-    if (account.settings && !account.reconnect)
+    if (account.settings && !account.reconnect) {
         void restoreAccountPreset();
+        void syncAccountPresets();
+    }
     renderJobs();
 }
 async function startAccountLink(files) {
@@ -745,12 +758,33 @@ async function restoreAccountPreset() {
     const session = token;
     try {
         const snapshot = await api(`${accountPath}/preferences`);
-        if (token !== session || !account.settings || !snapshot.preferences)
+        if (token !== session || !account.settings)
             return;
+        if (!snapshot.preferences) {
+            await saveAccountPreset();
+            return;
+        }
         presetPreference.value = snapshot.preferences.default_preset;
         localStorage.setItem('fetch.default-preset', localPreset());
     }
     catch { /* Keep the local preference when account storage is unavailable. */ }
+}
+async function syncAccountPresets() {
+    if (!account.settings || account.reconnect || Date.now() - lastPresetSync < 60000)
+        return;
+    lastPresetSync = Date.now();
+    const session = token;
+    try {
+        for (let batch = 0; batch < 4 && account.settings && token === session; batch++) {
+            const page = await api(`${accountPath}/presets`, 'POST', { cursor: presetSyncCursor });
+            if (token !== session)
+                break;
+            presetSyncCursor = page.more_to_sync ? undefined : page.cursor;
+            if (!presetSyncCursor && !page.more_to_sync)
+                break;
+        }
+    }
+    catch { /* Retain current presets and retry on the next refresh. */ }
 }
 async function syncAccountHistory() {
     if (!account.history || account.reconnect || syncInFlight || Date.now() - lastHistorySync < 60000)
@@ -771,38 +805,54 @@ async function syncAccountHistory() {
 }
 async function showAccountPicture() {
     const version = ++pictureVersion;
-    const avatar = $('account-avatar');
-    avatar.hidden = true;
-    avatar.removeAttribute('src');
+    if (accountPhoto)
+        URL.revokeObjectURL(accountPhoto);
+    accountPhoto = undefined;
     if (!account.linked || !account.has_picture)
         return;
     try {
         const photo = await api(`${accountPath}/photo`);
         if (version !== pictureVersion || !['image/png', 'image/jpeg', 'image/webp'].includes(photo.type))
             return;
-        avatar.src = `data:${photo.type};base64,${photo.content}`;
-        avatar.hidden = false;
+        const data = Uint8Array.from(atob(photo.content), char => char.charCodeAt(0));
+        accountPhoto = URL.createObjectURL(new Blob([data], { type: photo.type }));
+        renderAccount();
     }
     catch { /* The account name and username remain visible. */ }
 }
 function renderAccount() {
-    $('account-profile').hidden = !account.linked;
-    $('account-name').textContent = [account.given_name, account.family_name].filter(Boolean).join(' ') || account.name || 'X-Center ID';
-    $('account-username').textContent = account.username ? '@' + account.username : '';
-    if (!account.linked)
-        $('account-sync').hidden = true;
-    $('account-status').textContent = account.linked
-        ? account.reconnect ? 'Reconnect your account to continue syncing.' : `Connected as ${account.name}${account.stays_signed_in ? '' : ' · This session only'}`
-        : token ? 'Connect your account to sync settings and downloads.' : 'Sign in to Fetch to connect your account.';
+    const overview = $('account-overview');
+    if (account.client_id && overview.getAttribute('client-id') !== account.client_id)
+        overview.setAttribute('client-id', account.client_id);
+    overview.signIn = async () => {
+        if (xcenterOnly)
+            await startManagedSignIn();
+        else if (token)
+            await startAccountLink(false);
+        else
+            $('login-dialog').showModal();
+    };
+    overview.signOut = async () => {
+        await api('auth/logout', 'POST');
+        token = '';
+        jobs = [];
+        resetAccount();
+        connected(false);
+        renderJobs();
+    };
+    overview.profile = account.linked ? {
+        name: [account.given_name, account.family_name].filter(Boolean).join(' ') || account.name || 'X-Center ID',
+        username: account.username || '',
+        picture: accountPhoto,
+    } : null;
+    $('account-sync').hidden = !account.can_sync || !!account.reconnect;
+    $('account-status').textContent = account.reconnect
+        ? 'Reconnect your account to continue syncing.'
+        : account.linked && !account.stays_signed_in ? 'This session only' : '';
     const actions = $('account-actions');
     actions.replaceChildren();
     if (token) {
-        if (account.linked)
-            actions.append(button('Sync settings', () => {
-                $('account-sync').hidden = false;
-                $('sync-heading').focus();
-            }));
-        if (!account.linked || account.reconnect || !account.can_sync)
+        if (account.linked && (account.reconnect || !account.can_sync))
             actions.append(button(account.linked ? 'Reconnect X-Center ID' : 'Connect X-Center ID', () => startAccountLink(!!account.can_save_files), 'button primary'));
         if (account.linked && !account.can_save_files && !account.reconnect)
             actions.append(button('Enable saving to Files', () => startAccountLink(true)));
@@ -924,6 +974,8 @@ void fetch(`/api/v1/${accountPath}/available`, { cache: 'no-store' })
     accountAvailable = (await response.json()).available === true; })
     .then(async () => {
     $('account-nav').hidden = !accountAvailable;
+    $('session-button').hidden = view === 'settings' && accountAvailable;
+    renderAccount();
     if (!accountAvailable)
         return;
     if (!token) {

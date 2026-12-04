@@ -7,6 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		E8D4DB8D1D2FB3A9AA8A0001 /* SDKAccountOverview.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8D4DB8D1D2FB3A9AA8A0002 /* SDKAccountOverview.swift */; };
 		03078CDCBD53D5384DFF1A01 /* Store.swift in Sources */ = {isa = PBXBuildFile; fileRef = C5E696B7475857CC37D5E6DC /* Store.swift */; };
 		040E5BB7769A3AF844749D1F /* Ideas.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8D611ED64E69E7CD636DA5A6 /* Ideas.swift */; };
 		2CD293975A54CA50A53E8C99 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 74C139371EE0CC764C53654A /* PrivacyInfo.xcprivacy */; };
@@ -54,6 +55,7 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
+		E8D4DB8D1D2FB3A9AA8A0002 /* SDKAccountOverview.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = SDKAccountOverview.swift; sourceTree = "<group>"; };
 		414C35BCB1ADFDB913F43699 /* Fetch.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Fetch.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		4A1CA63A41919584A0E75EE9 /* APIClient.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = APIClient.swift; sourceTree = "<group>"; };
 		59EAF4BCB3815552B62EA859 /* ReleaseCatalog.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = ReleaseCatalog.swift; sourceTree = "<group>"; };
@@ -113,6 +115,7 @@
 				5F4799E651215849747657C1 /* PairingScanner.swift */,
 				59EAF4BCB3815552B62EA859 /* ReleaseCatalog.swift */,
 				97C2C2A04D969A3B39DFE368 /* SettingsViews.swift */,
+				E8D4DB8D1D2FB3A9AA8A0002 /* SDKAccountOverview.swift */,
 				C5E696B7475857CC37D5E6DC /* Store.swift */,
 				690DCDDA1E344896B9FA3306 /* Transfers.swift */,
 				CD7CFDB5A44C104B560CF157 /* Updates.swift */,
@@ -281,6 +284,7 @@
 				62A581DB65F3F0781F3A0E2F /* PairingScanner.swift in Sources */,
 				DE897B42C772A974234963F9 /* ReleaseCatalog.swift in Sources */,
 				C013B98B53F3F42AECEE1263 /* SettingsViews.swift in Sources */,
+				E8D4DB8D1D2FB3A9AA8A0001 /* SDKAccountOverview.swift in Sources */,
 				03078CDCBD53D5384DFF1A01 /* Store.swift in Sources */,
 				FF1339FB962EEEF3F646BDD2 /* Transfers.swift in Sources */,
 				973BB9BE99B4B52E242E105B /* Updates.swift in Sources */,

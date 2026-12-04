@@ -7,8 +7,4 @@
 
 @media(max-width:700px){.job{display:grid;grid-template-columns:37px minmax(0,1fr) auto;align-items:start}.job-content{grid-column:2;min-width:0}.job>.status{grid-column:3}.job-actions{grid-column:2/-1;margin-left:0}.job h3{line-height:1.4;word-break:normal}}
 
-.account-profile { display: flex; align-items: center; gap: .85rem; margin-block: .75rem; }
-.account-profile[hidden], #account-avatar[hidden] { display: none; }
-.account-profile img { border-radius: 50%; object-fit: cover; background: var(--surface); }
-.account-profile p { margin: .15rem 0 0; overflow-wrap: anywhere; }
-#account-sync { scroll-margin-block: 1rem; }
+#account-overview { margin-block: 1rem; }

@@ -3,7 +3,7 @@
 import json
 import secrets
 import time
-from threading import BoundedSemaphore
+from threading import BoundedSemaphore, Lock
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
 from uuid import UUID
@@ -16,6 +16,7 @@ from . import xcenter_sdk as sdk
 from .config import DATA
 from .db import connect
 from .security import digest, safe_name
+from .models import Preset, Selection
 
 PREFIX = '/api/v1/account/xcenter'
 BROWSER_COOKIE = '__Secure-fetch-xid'
@@ -24,6 +25,7 @@ WEB_HEADER = 'x-fetch-web'
 LINK_IDLE = 14 * 86400
 SDK_SLOTS = BoundedSemaphore(4)
 UPLOAD_SLOTS = BoundedSemaphore(1)
+TOKEN_LOCKS = [Lock() for _ in range(32)]
 
 
 def web_session_cookie(request):
@@ -99,6 +101,12 @@ def _failure(error):
 
 
 def _tokens(config, device_id, scope, choice=None, *, include_subject=False):
+    lock = TOKEN_LOCKS[int(digest(device_id)[:8], 16) % len(TOKEN_LOCKS)]
+    with lock:
+        return _locked_tokens(config, device_id, scope, choice, include_subject=include_subject)
+
+
+def _locked_tokens(config, device_id, scope, choice=None, *, include_subject=False):
     # Remove the refresh token before dispatch. Concurrent requests cannot reuse it,
     # including after a timeout where the issuer may have already rotated the grant.
     with connect() as db:
@@ -246,7 +254,7 @@ def routes(require_device, own_job):
         tokens = sdk.unseal(config, device['id'], link['tokens'])
         identity = json.loads(link['identity'])
         return {
-            'linked': True, 'name': identity['name'], 'settings': bool(link['settings']),
+            'linked': True, 'client_id': config['clientId'], 'name': identity['name'], 'settings': bool(link['settings']),
             'username': identity.get('username'), 'given_name': identity.get('given_name'),
             'family_name': identity.get('family_name'), 'has_picture': bool(identity.get('has_picture')),
             'history': bool(link['history']), 'can_sync': 'app_data' in tokens['scopes'],
@@ -423,6 +431,8 @@ def routes(require_device, own_job):
             db.execute('UPDATE xid_links SET settings=?,history=? WHERE device=?', (body.settings, body.history, device['id']))
             subject = digest(json.loads(link['identity'])['sub'])
             db.execute('INSERT OR REPLACE INTO xid_sync_choices VALUES(?,?,?)', (subject, body.settings, body.history))
+            db.execute("UPDATE xid_links SET settings=?,history=? WHERE json_extract(identity,'$.sub')=?",
+                       (body.settings, body.history, json.loads(link['identity'])['sub']))
 
     @router.get(PREFIX + '/preferences')
     def get_preferences(device=Depends(require_device), config=Depends(configured)):
@@ -450,25 +460,59 @@ def routes(require_device, own_job):
         token, subject = _tokens(config, device['id'], 'app_data', 'history', include_subject=True)
         with connect() as db:
             rows = db.execute(
-                """SELECT id,title,created,size,state FROM jobs AS j
-                   WHERE owner=? AND state IN ('ready','expired','failed','cancelled')
-                   AND NOT EXISTS (SELECT 1 FROM xid_history_receipts AS r
-                                   WHERE r.owner=j.owner AND r.subject=? AND r.job=j.id)
-                   ORDER BY created DESC LIMIT 26""", (device['owner'], subject),
+                """SELECT j.id,j.title,j.created,j.updated,j.size,j.state,j.selection,j.sha256,j.priority,j.version
+                   FROM jobs AS j LEFT JOIN xid_record_receipts AS r
+                   ON r.owner=j.owner AND r.subject=? AND r.collection='download_history' AND r.record=j.id
+                   WHERE j.owner=? AND (r.signature IS NULL OR r.signature!=CAST(j.version AS TEXT))
+                   ORDER BY j.updated DESC LIMIT 26""", (subject, device['owner']),
             ).fetchall() if not body.cursor else []
         records = [{
             'id': row['id'],
-            'data': {'title': row['title'][:200], 'created': row['created'], 'size': row['size'], 'state': row['state']},
+            'data': {'title': row['title'][:200], 'created': row['created'], 'updated': row['updated'],
+                     'size': row['size'], 'state': row['state'], 'source_revision': row['version'],
+                     'selection': Selection.model_validate_json(row['selection']).model_dump(),
+                     'sha256': row['sha256'], 'priority': row['priority']},
         } for row in rows[:25]]
         try:
             page = _call(config, 'history', accessToken=token, records=records, cursor=body.cursor)
         except sdk.SDKError as error:
             raise _failure(error) from None
         with connect() as db:
-            db.executemany('INSERT OR IGNORE INTO xid_history_receipts VALUES(?,?,?)',
-                           ((device['owner'], subject, row['id']) for row in rows[:25]))
+            db.executemany('INSERT OR REPLACE INTO xid_record_receipts VALUES(?,?,?,?,?)',
+                           ((device['owner'], subject, 'download_history', row['id'], str(row['version'])) for row in rows[:25]))
         return {'records': [{'id': row['id'], **row['data']} for row in page['records']],
                 'cursor': page.get('nextCursor'), 'more_to_sync': len(rows) > 25}
+
+    @router.post(PREFIX + '/presets')
+    def sync_presets(body: RecordsRequest, device=Depends(require_device), config=Depends(configured)):
+        token, subject = _tokens(config, device['id'], 'app_data', 'settings', include_subject=True)
+        with connect() as db:
+            rows = db.execute(
+                """SELECT p.* FROM presets AS p LEFT JOIN xid_record_receipts AS r
+                   ON r.owner=p.owner AND r.subject=? AND r.collection='presets' AND r.record=p.id
+                   WHERE p.owner=? AND r.record IS NULL ORDER BY p.id LIMIT 26""",
+                (subject, device['owner']),
+            ).fetchall() if not body.cursor else []
+        records = [{'id': row['id'], 'data': {'name': row['name'],
+                    'selection': Selection.model_validate_json(row['selection']).model_dump()}} for row in rows[:25]]
+        try:
+            page = _call(config, 'presets', accessToken=token, records=records, cursor=body.cursor)
+        except sdk.SDKError as error:
+            raise _failure(error) from None
+        with connect() as db:
+            for record in page['records']:
+                try:
+                    ident = str(UUID(record['id']))
+                    preset = Preset.model_validate(record['data'])
+                except (KeyError, ValueError, TypeError):
+                    continue
+                db.execute('INSERT OR IGNORE INTO presets VALUES(?,?,?,?)',
+                           (ident, device['owner'], preset.name, preset.selection.model_dump_json()))
+                db.execute('INSERT OR IGNORE INTO xid_record_receipts VALUES(?,?,?,?,?)',
+                           (device['owner'], subject, 'presets', ident, '1'))
+            db.executemany('INSERT OR IGNORE INTO xid_record_receipts VALUES(?,?,?,?,?)',
+                           ((device['owner'], subject, 'presets', row['id'], '1') for row in rows[:25]))
+        return {'cursor': page.get('nextCursor'), 'more_to_sync': len(rows) > 25}
 
     @router.post(PREFIX + '/files/{job_id}', status_code=201)
     def upload(job_id: UUID, device=Depends(require_device), config=Depends(configured)):

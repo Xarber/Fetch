@@ -226,3 +226,47 @@ def test_managed_sign_in_rejects_password_and_binds_library(accounts, monkeypatc
         assert 'HttpOnly' in response.headers['set-cookie']
         assert 'Max-Age' not in response.headers['set-cookie']
         assert accounts.post('/api/v1/auth/logout', headers={'X-Fetch-Web': '1'}).status_code == 204
+
+
+def test_history_reexports_changed_states_and_merges_private_presets(accounts, auth, linked_device, monkeypatch):
+    import time
+    from uuid import uuid4
+
+    from fetch_server.db import connect
+
+    job_id, preset_id = str(uuid4()), str(uuid4())
+    now = time.time()
+    with connect() as db:
+        db.execute("""INSERT INTO jobs(id,owner,inspection,title,selection,state,created,updated,request_key)
+                      VALUES(?,?,?,?,?,?,?,?,?)""",
+                   (job_id, 'admin', 'test', 'Fixture', '{}', 'queued', now, now, job_id))
+
+    observed = []
+
+    def provider(config, operation, **fields):
+        if operation == 'refresh':
+            return {'access_token': 'fixture', 'expires_in': 600}
+        if operation == 'history':
+            target = next((record['data'] for record in fields['records'] if record['id'] == job_id), None)
+            observed.append(target)
+            return {'records': fields['records']}
+        assert operation == 'presets'
+        return {'records': [{'id': preset_id, 'data': {'name': 'My synced preset', 'selection': {'preset': 'audio'}}}]}
+
+    monkeypatch.setattr(xcenter_sdk, 'call', provider)
+    try:
+        assert accounts.post(PREFIX + '/history', headers=auth, json={}).status_code == 200
+        assert accounts.post(PREFIX + '/history', headers=auth, json={}).status_code == 200
+        with connect() as db:
+            db.execute("UPDATE jobs SET state='ready',version=version+1 WHERE id=?", (job_id,))
+        assert accounts.post(PREFIX + '/history', headers=auth, json={}).status_code == 200
+        assert [row['state'] if row else None for row in observed] == ['queued', None, 'ready']
+        assert observed[2]['source_revision'] == 2
+        assert accounts.post(PREFIX + '/presets', headers=auth, json={}).status_code == 200
+        presets = accounts.get('/api/v1/presets', headers=auth).json()
+        assert next(row for row in presets if row['id'] == preset_id)['selection']['preset'] == 'audio'
+    finally:
+        with connect() as db:
+            db.execute('DELETE FROM xid_record_receipts WHERE record IN (?,?)', (job_id, preset_id))
+            db.execute('DELETE FROM jobs WHERE id=?', (job_id,))
+            db.execute('DELETE FROM presets WHERE id=?', (preset_id,))

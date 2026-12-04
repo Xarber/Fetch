@@ -59,15 +59,23 @@ async function run() {
     case 'get': return client.records.get(input.collection, input.id, { signal });
     case 'put': return client.records.put(input.collection, input.id, { data: input.data, public: false }, { revision: input.revision, signal });
     case 'delete': return client.records.delete(input.collection, input.id, { revision: input.revision, signal });
+    case 'presets':
     case 'history': {
+      const collection = operation === 'history' ? 'download_history' : 'presets';
       for (const record of input.records) {
+        let existing;
         try {
-          await client.records.put('download_history', record.id, { data: record.data, public: false }, { revision: 0, signal });
+          existing = await client.records.get(collection, record.id, {signal});
         } catch (error) {
-          if (!(error instanceof sdk.XCenterError) || ![409, 412].includes(error.status)) throw error;
+          if (!(error instanceof sdk.XCenterError) || error.status !== 404) throw error;
         }
+        // Preset IDs are immutable; history follows the most recent source revision.
+        if (existing && (operation === 'presets' ||
+            (existing.data?.source_revision ?? 0) >= record.data.source_revision)) continue;
+        await client.records.put(collection, record.id, {data:record.data,public:false},
+          {revision:existing?.revision ?? 0,signal});
       }
-      return client.records.list('download_history', { cursor: input.cursor, signal });
+      return client.records.list(collection, { cursor: input.cursor, signal });
     }
     case 'upload_start': return client.files.transfers.start({ name: input.name, size: input.size }, { signal });
     case 'upload': return upload(client, input);

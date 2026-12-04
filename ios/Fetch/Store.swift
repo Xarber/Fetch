@@ -32,6 +32,10 @@ import Observation
         guard let profile = profiles.first(where: { $0.id == selectedId }) else { return nil }
         return FetchAPI(profile: profile, token: Keychain.read(profile.id))
     }
+    @ObservationIgnored private var syncingAccount = false
+    @ObservationIgnored private var lastAccountSync = Date.distantPast
+    @ObservationIgnored private var accountSyncToken = ""
+    @ObservationIgnored private var presetSyncCursor: String?
     private static var unreadableFiles = Set<String>()
     static let support: URL = {
         let folder = URL.applicationSupportDirectory.appendingPathComponent("Fetch", isDirectory: true)
@@ -42,8 +46,14 @@ import Observation
         profiles = Self.load("servers.json", default: [])
         selectedId = UserDefaults.standard.string(forKey: "server") ?? profiles.first?.id ?? ""
         if let endpoint = Self.managedServer {
-            let profile = profiles.first { $0.url == endpoint }
-            selectedId = profile?.id ?? ""
+            if let profile = profiles.first(where: { $0.url == endpoint }) {
+                selectedId = profile.id
+            } else {
+                let profile = ServerProfile(name: "Fetch", url: endpoint)
+                profiles.append(profile)
+                selectedId = profile.id
+                try? Self.save(profiles, name: "servers.json")
+            }
         }
         ideas = Self.load("ideas.json", default: [])
         jobs = Self.load("jobs-\(selectedId).json", default: [])
@@ -89,8 +99,92 @@ import Observation
             jobs = loaded; serverStatus = health; connected = true
             try Self.save(jobs, name: "jobs-\(id).json")
             await updates.check(using:api)
+            await syncAccount(using: api)
         } catch { connected = false }
     }
+    private func localAccountPreferences() -> XCenterPreferences {
+        let defaults = UserDefaults.standard
+        return XCenterPreferences(
+            automaticUpdates: defaults.object(forKey: "automaticUpdates") as? Bool ?? true,
+            wifiOnly: defaults.bool(forKey: "wifiOnly"),
+            defaultPreset: defaults.string(forKey: "defaultPreset") ?? "compatible"
+        )
+    }
+
+    private func applyAccountPreferences(_ preferences: XCenterPreferences) {
+        let defaults = UserDefaults.standard
+        defaults.set(preferences.automaticUpdates, forKey: "automaticUpdates")
+        defaults.set(preferences.wifiOnly, forKey: "wifiOnly")
+        defaults.set(preferences.defaultPreset, forKey: "defaultPreset")
+    }
+
+    private func syncAccount(using api: FetchAPI) async {
+        guard !api.token.isEmpty, !syncingAccount else { return }
+        if accountSyncToken != api.token {
+            accountSyncToken = api.token
+            lastAccountSync = .distantPast
+            presetSyncCursor = nil
+        }
+        guard Date().timeIntervalSince(lastAccountSync) >= 60 else { return }
+        lastAccountSync = Date()
+        syncingAccount = true
+        defer { syncingAccount = false }
+        let path = "account/xcenter"
+        do {
+            let account: XCenterAccount = try await api.request(path)
+            guard account.linked, account.reconnect != true else { return }
+            if account.settings == true {
+                let filename = "account-preferences-\(api.profile.id).json"
+                let previous: XCenterPreferenceRecord? = Self.load(filename, default: nil)
+                let local = localAccountPreferences()
+                let remote: XCenterPreferenceRecord = try await api.request(path + "/preferences")
+                guard selectedId == api.profile.id, self.api?.token == api.token else { return }
+                guard local == localAccountPreferences() else { return }
+                let merged: XCenterPreferences
+                if let cloud = remote.preferences {
+                    if let base = previous?.preferences {
+                        merged = XCenterPreferences(
+                            automaticUpdates: cloud.automaticUpdates == base.automaticUpdates ? local.automaticUpdates : cloud.automaticUpdates,
+                            wifiOnly: cloud.wifiOnly == base.wifiOnly ? local.wifiOnly : cloud.wifiOnly,
+                            defaultPreset: cloud.defaultPreset == base.defaultPreset ? local.defaultPreset : cloud.defaultPreset
+                        )
+                    } else {
+                        merged = cloud
+                    }
+                } else {
+                    merged = local
+                }
+                if remote.preferences != merged {
+                    struct Write: Encodable { let revision: Int; let preferences: XCenterPreferences }
+                    let posted: XCenterPreferenceRecord = try await api.request(path + "/preferences", method: "PUT",
+                        body: FetchAPI.encoder.encode(Write(revision: remote.revision, preferences: merged)))
+                    guard self.api?.token == api.token else { return }
+                    if local == localAccountPreferences() { applyAccountPreferences(merged) }
+                    try Self.save(posted, name: filename)
+                } else {
+                    applyAccountPreferences(merged)
+                    try Self.save(remote, name: filename)
+                }
+                struct PresetPage: Decodable { let cursor: String?; let moreToSync: Bool }
+                for _ in 0..<4 {
+                    let body: [String: Any] = presetSyncCursor.map { ["cursor": $0] } ?? [:]
+                    let page: PresetPage = try await api.send(path + "/presets", object: body)
+                    guard self.api?.token == api.token else { return }
+                    presetSyncCursor = page.moreToSync ? nil : page.cursor
+                    if presetSyncCursor == nil && !page.moreToSync { break }
+                }
+            }
+            if account.history == true {
+                for _ in 0..<4 {
+                    let page: XCenterHistoryPage = try await api.send(path + "/history", object: [:])
+                    if !page.moreToSync { break }
+                }
+            }
+        } catch {
+            // Local data stays usable. The next foreground refresh can retry.
+        }
+    }
+
     func inspect() async {
         guard let api else { error = "Add a server in Settings first."; return }
         busy = true; defer { busy = false }

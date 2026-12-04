@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { expect, test } from '@playwright/test';
+import { readFileSync } from 'node:fs';
 
 test('restored account session, settings and sign-out at phone width', async ({ browser }) => {
  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, serviceWorkers: 'block' });
@@ -17,7 +18,9 @@ test('restored account session, settings and sign-out at phone width', async ({ 
    case 'auth/session': return route.fulfill({ json: { connected: true } });
    case 'downloads': return route.fulfill({ json: [] });
    case 'status': return route.fulfill({ json: { storage: { free: 5000 }, worker_online: true } });
-   case 'account/xcenter': return route.fulfill({ json: { linked: true, name: 'Test account', username: 'test-account', can_sync: true, settings: true, stays_signed_in: true } });
+   case 'account/xcenter': return route.fulfill({ json: { linked: true, name: 'Test account', username: 'test-account', has_picture: true, client_id:'fixture-client', can_sync: true, settings: true, stays_signed_in: true } });
+   case 'account/xcenter/photo': return route.fulfill({ json: { type:'image/png', content:readFileSync('web/xcenter/xcenter-id-mark.png').toString('base64') } });
+   case 'account/xcenter/presets': return route.fulfill({ json: { cursor:null,more_to_sync:false } });
    case 'account/xcenter/preferences': return route.fulfill({ json: { revision: 1, preferences: { default_preset: 'audio' } } });
    case 'auth/logout':
     authenticated = false;
@@ -26,17 +29,19 @@ test('restored account session, settings and sign-out at phone width', async ({ 
   }
  });
  await page.goto('http://127.0.0.1:8787/#settings');
- await expect(page.getByText('Connected as Test account')).toBeVisible();
- await expect(page.getByText('@test-account')).toBeVisible();
- await page.getByRole('button', { name: 'Sync settings', exact: true }).click();
- await expect(page.getByRole('heading', { name: 'Sync settings' })).toBeFocused();
+ await expect(page.getByRole('heading',{name:'Test account'})).toBeVisible();
+ await expect(page.locator('xcenter-account-overview section').getByText('@test-account')).toBeVisible();
+ await expect(page.locator('xcenter-account-overview')).toHaveCount(1);
+ await expect.poll(()=>page.locator('xcenter-account-overview .identity img').evaluateAll(images=>images.some(img=>(img as HTMLImageElement).complete&&(img as HTMLImageElement).naturalWidth>0))).toBe(true);
+ await page.getByRole('button',{name:'Manage account & data →'}).click();
+ await expect(page.getByRole('heading',{name:'Sync settings'})).toBeVisible();
  await page.getByRole('button', { name: 'Use account settings' }).click();
  await expect(page.getByLabel('Default format')).toHaveValue('audio');
  await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
  await page.getByRole('button', { name: 'Sign out', exact: true }).click();
- await expect(page.getByText('Sign in to Fetch to connect your account.')).toBeVisible();
+ await expect(page.getByRole('button',{name:'Continue with X-Center ID'})).toBeVisible();
  await page.reload();
- await expect(page.getByText('Sign in to Fetch to connect your account.')).toBeVisible();
+ await expect(page.getByRole('button',{name:'Continue with X-Center ID'})).toBeVisible();
  await context.close();
 });
 
