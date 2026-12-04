@@ -81,3 +81,5 @@ The verified pre-cutover SQLite snapshot is `pre-xid-q2e8rvfb.sqlite3`. Roll bac
 ### Owner and profile correction — 2026-12-04
 
 The issuer returned the registration owner's account identifier to confidential Fetch UserInfo. Fetch had pinned a locally derived pairwise subject instead, so a valid owner session was rejected. The protected configuration now uses the identifier that was observed through live validated UserInfo. The credential, callback and existing library were preserved. Future owner fixes must compare actual issuer claims for this registration.
+
+The account overview and sync settings are live in API revision `c9c9b94`. The pre-cutover SQLite snapshot is `pre-profile-yx4yu7pz.sqlite3`. If needed, use the previous API image with the same account-enabled Compose override, shared data and corrected owner mapping.

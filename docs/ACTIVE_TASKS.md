@@ -10,11 +10,13 @@
 
 | FETCH-06 | “Also remove the old login, remember no duplicates” | Implemented | Managed production API 0ac0fd9 offers X-Center ID only and returns 410 for the legacy password endpoint. The existing library is bound to the active registration owner's issuer subject. Verified one-time proof and owner mismatch in tests, and the real issuer redirect on staging and production. Still needs an end-to-end passkey sign-in by the owner and native runtime validation. |
 
-| FETCH-07 | Fix owner sign-in, complete the account overview, and sync Fetch data | In Progress | Confirmed live UserInfo returns the owner account identifier while Fetch pinned an incompatible derived identifier. Corrected the protected owner mapping in production. Profile fields, authenticated photo, direct Sync settings and automatic web preference/history sync are in this batch. Native runtime and wider data sync remain open. |
+| FETCH-07 | Fix owner sign-in, complete the account overview, and sync Fetch data | In Progress | Confirmed live UserInfo returns the owner account identifier while Fetch pinned an incompatible derived identifier. Corrected the protected owner mapping in production. Production API c9c9b94 includes profile fields, authenticated photo, direct Sync settings, and automatic web preference/history sync after opt-in. The deployed browser asset checksum matches. Focused browser tests passed. A fresh owner passkey sign-in, complete account data coverage, Files verification and native runtime remain open. Next: verify the owner passkey callback, then extend backup/sync coverage and test on Web and iOS. [Native artifact run](https://github.com/Xarber/Fetch/actions/runs/47334315965). |
 
 Work resumed on 2026-11-30 and was checkpointed under UADS §0 when the five-hour window reached 0% remaining, with a reported reset at 22:30 CET that day. The weekly window had 27% remaining, with its reported reset at 12:07 CET on 2026-12-03. Resume with the first step below and preserve the earlier queue entries. No application build was started for this integration.
 
 On 2026-12-01 the five-hour window reached 3% remaining with a reported reset at 03:14 CET on 2026-12-02. Work paused under UADS §0. The weekly window was ignored at the user's request. The live Fetch service still uses `0440f1b`.
+
+On 2026-12-04 the five-hour window reached 7% remaining, with a reported reset at 18:13 CET. Checkpoint under UADS §0 after verifying the c9c9b94 deployment. The owner correction and web account UI are live.
 
 ## FETCH-05 next actions
 
